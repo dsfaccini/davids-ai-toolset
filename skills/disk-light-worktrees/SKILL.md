@@ -1,6 +1,6 @@
 ---
 name: disk-light-worktrees
-description: Load before creating a git worktree when disk space is a concern, such as many parallel worktrees of a large repository. Sets up worktrees with artifact-fs, which mounts a worktree lazily from a blobless clone with a shared blob cache. Covers installing artifact-fs, creating, checking and removing a worktree, and which files to symlink or copy into it. Skip on a reflink filesystem (APFS, Btrfs, XFS with reflink) when a copy-on-write worktree tool is available, for one or two worktrees, and when commands that walk the whole tree must stay fast.
+description: Load before creating a git worktree when disk space is a concern, such as many parallel worktrees of a large repository. Sets up worktrees with artifact-fs, which mounts a worktree lazily from a blobless clone with a shared blob cache. Covers installing artifact-fs, creating, checking and removing a worktree, and which files to symlink or copy into it. Skip when slimtree is available (`uv tool install slimtree`), on a reflink filesystem (APFS, Btrfs, XFS with reflink) when a copy-on-write worktree tool is available, and when commands that walk the whole tree must stay fast.
 ---
 
 # Disk-light worktrees
@@ -21,7 +21,7 @@ A linked git worktree at a path you chose, mounted by its own artifact-fs daemon
 ## When not to use
 
 - On a reflink filesystem (APFS, Btrfs, XFS with reflink), use a copy-on-write worktree tool when one is available. It costs less per command.
-- For one or two worktrees, `git worktree add` is simpler.
+- When slimtree is available, use it instead. `slimtree new <branch>` makes a disk-light worktree in one command: from APFS clones on macOS, from an artifact-fs mount on Linux. Install it with `uv tool install slimtree`.
 - Every command that walks the tree is slower through FUSE. Measured on a 16-core Linux box with ext4, `rg` over a worktree took 0.59 s through artifact-fs against 0.03 s on a native checkout, cold.
 
 ## Install artifact-fs
