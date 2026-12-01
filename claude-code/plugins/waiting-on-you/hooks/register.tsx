@@ -77,6 +77,11 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // The answer goes to the main session's prompt, which a subagent never reads.
+  for (const tool of ['mcp__waiting-on-you__add', 'mcp__waiting-on-you__resolve']) {
+    on('tool.offer', { tool }, ($, e, next) => (e.agentId === undefined ? next(e) : { isOffered: false }))
+  }
+
   on('tool.run', { tool: 'mcp__waiting-on-you__add' }, async ($, e) => {
     const title = text(e.title)
     if (title === undefined) {

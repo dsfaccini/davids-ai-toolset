@@ -1,3 +1,4 @@
+import type { Origin } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
 test('an added item shows in the band and pane; done tells the agent', async ($, on) => {
@@ -144,4 +145,15 @@ test('a pick and a typed value come back as answers', async ($, on) => {
     'The user answered on the "Waiting on you" pane: Name the bucket [text01]\nlogs-eu',
   ])
   await pane.unmount()
+})
+
+test('a subagent is not offered the tools', async ($, on) => {
+  on('tool.offer', () => ({ isOffered: true }))
+  const provider: Origin = { plugin: 'waiting-on-you', tier: 'user' }
+
+  const main = await $.tool.offer({ tool: 'mcp__waiting-on-you__add', provider, for: 'list' })
+  const sub = await $.tool.offer({ tool: 'mcp__waiting-on-you__add', provider, for: 'list', agentId: 'a1' })
+
+  expect(main.isOffered).toBe(true)
+  expect(sub.isOffered).toBe(false)
 })
