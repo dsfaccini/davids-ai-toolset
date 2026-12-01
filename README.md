@@ -21,6 +21,7 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 
 - [last-message-time](claude-code/plugins/last-message-time): shows when the last message was sent, after a resume or a long idle.
 - [shell-guards](claude-code/plugins/shell-guards): blocks force pushes, busy-wait loops, broad process kills, unapproved recursive deletes, and whole-suite test and type-check runs in pydantic-ai. Also installs into Grok Build, Codex and mastracode.
+- [waiting-on-you](claude-code/plugins/waiting-on-you): a pane of actions and questions the agent is waiting on you for; it keeps working, and hears your answer when you give it.
 
 ### pi extensions
 

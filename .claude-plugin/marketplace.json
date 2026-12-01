@@ -1,7 +1,9 @@
 {
   "name": "davids-ai-toolset",
   "description": "Claude Code plugins from davids-ai-toolset",
-  "owner": { "name": "dsfaccini" },
+  "owner": {
+    "name": "dsfaccini"
+  },
   "plugins": [
     {
       "name": "last-message-time",
@@ -12,6 +14,11 @@
       "name": "shell-guards",
       "source": "./claude-code/plugins/shell-guards",
       "description": "Blocks force pushes, busy-wait loops, broad process kills, recursive deletes outside approved roots, and whole-suite test and type-check runs in pydantic-ai"
+    },
+    {
+      "name": "waiting-on-you",
+      "source": "./claude-code/plugins/waiting-on-you",
+      "description": "A pane of actions and questions the agent is waiting on you for; it keeps working and hears your answer"
     }
   ]
 }
