@@ -21,10 +21,23 @@ const mountPane = ($: TestEngine) =>
     },
   })
 
-// Stands in for the engine: records each prompt the plugin submits and each pane it closes.
-const engine = (on: Hooks) => {
+// Stands in for the engine: records each prompt the plugin submits and each pane it closes,
+// and keeps the plugin's store in `stored`.
+const engine = (on: Hooks, stored = new Map<string, unknown>()) => {
   const submitted: string[] = []
   const closed: string[] = []
+  on('store.get', (_, e) => ({ value: stored.get(e.key) }))
+  on('store.set', (_, e) => {
+    stored.set(e.key, e.value)
+
+    return { value: undefined }
+  })
+  on('store.delete', (_, e) => {
+    stored.delete(e.key)
+
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: [...stored.keys()] }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__waiting-on-you__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.close', (_, e) => {
@@ -38,8 +51,10 @@ const engine = (on: Hooks) => {
     return { text: e.text }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'session-1' }))
+  on('clock.now', () => ({ value: 10_000_000_000 }))
 
-  return { submitted, closed }
+  return { submitted, closed, stored }
 }
 
 test('an added item shows in the band and pane; done tells the agent', async ($, on) => {
@@ -146,4 +161,22 @@ test('a subagent is not offered the tools', async ($, on) => {
 
   expect(main.isOffered).toBe(true)
   expect(sub.isOffered).toBe(false)
+})
+
+test('a resumed session shows the items it left unanswered', async ($, on) => {
+  const stored = new Map<string, unknown>([
+    ['items:session-1', { savedAt: 9_999_000_000, items: [{ id: 'old001', title: 'Plug in the SD card' }] }],
+    ['items:gone', { savedAt: 0, items: [{ id: 'old002', title: 'Expired' }] }],
+  ])
+  const { submitted } = engine(on, stored)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  expect([...stored.keys()]).toEqual(['items:session-1'])
+  const pane = await mountPane($)
+  expect((await pane.find({ type: 'Text', text: /SD card/ }))?.text).toBe('Plug in the SD card')
+  await pane.press({ key: 'old001' })
+
+  expect(submitted).toEqual(['The user marked done on the "Waiting on you" pane: Plug in the SD card [old001]'])
+  expect(stored.size).toBe(0)
+  await pane.unmount()
 })

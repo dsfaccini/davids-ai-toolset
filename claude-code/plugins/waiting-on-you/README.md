@@ -27,7 +27,7 @@ It needs a Claude Code newer than 2.1.296, which lacks the `tool.run` event; it 
 
 - The pane docks beside the chat in the terminal's fullscreen layout. It opens by itself from 144 columns wide; below that, press **show** on the line above the prompt.
 - Clicks register in the fullscreen layout. From the keyboard, ctrl+x then tab moves into the pane; Tab or the arrows move between buttons and fields, and Enter presses.
-- The list lives in the session: a restart or `--resume` starts it empty.
+- Unanswered items come back when you resume the session, for up to 30 days.
 - Subagents are not offered the tools: an answer goes to the main session, which a subagent never reads.
 - Answers land in the transcript, so never use it for a secret.
 

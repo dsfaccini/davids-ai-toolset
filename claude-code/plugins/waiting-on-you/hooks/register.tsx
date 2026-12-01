@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 import type { WaitingItem } from '../types'
 
@@ -13,6 +13,34 @@ const items = atom({ plugin: 'waiting-on-you', key: 'items' }, [], {
 const notes = atom({ plugin: 'waiting-on-you', key: 'notes' }, {}, {
   shape: 'notes-1',
 })
+
+// Unanswered items outlive the process under the session's id, so a resume
+// shows them again. Kept for a month at most.
+const SAVED_FOR_MS = 30 * 24 * 60 * 60 * 1000
+
+const savedKey = async ($: EngineInterface) => `items:${await $.session.id()}`
+
+const save = async ($: EngineInterface) => {
+  const list = await read($, items)
+  const key = await savedKey($)
+  if (list.length === 0) {
+    await $.store.delete(key)
+  } else {
+    await $.store.set(key, { savedAt: await $.clock.now(), items: list })
+  }
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const isItem = (value: unknown): value is WaitingItem =>
+  isRecord(value) && typeof value.id === 'string' && typeof value.title === 'string'
+
+const savedItems = (value: unknown): WaitingItem[] =>
+  isRecord(value) && Array.isArray(value.items) ? value.items.filter(isItem) : []
+
+const savedAt = (value: unknown): number =>
+  isRecord(value) && typeof value.savedAt === 'number' ? value.savedAt : 0
 
 const text = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
@@ -28,6 +56,17 @@ const texts = (value: unknown): string[] | undefined => {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    const now = await $.clock.now()
+    for (const key of await $.store.keys()) {
+      if (key.startsWith('items:') && now - savedAt(await $.store.get(key)) > SAVED_FOR_MS) {
+        await $.store.delete(key)
+      }
+    }
+    const restored = savedItems(await $.store.get(await savedKey($)))
+    if (restored.length > 0 && (await read($, items)).length === 0) {
+      await update($, items, () => restored)
+      void $.ui.open({ id: PANE, title: TITLE })
+    }
     await $.tool.register({
       name: 'add',
       isDeferred: false,
@@ -104,6 +143,7 @@ export const register: Register = on => {
       textAnswer: options === undefined && e.textAnswer === true ? true : undefined,
     }
     await update($, items, list => [...list, item])
+    await save($)
     void $.ui.open({ id: PANE, title: TITLE })
 
     return {
@@ -118,6 +158,7 @@ export const register: Register = on => {
       return { deny: `no item ${id ?? ''} on the pane` }
     }
     await update($, items, all => all.filter(item => item.id !== id))
+    await save($)
     if (list.length === 1) {
       await $.ui.close({ id: PANE })
     }
@@ -154,6 +195,7 @@ export const register: Register = on => {
       }
       const left = await read($, items)
       await update($, items, all => all.filter(one => one.id !== item.id))
+      await save($)
       await update($, notes, all => Object.fromEntries(Object.entries(all).filter(([id]) => id !== item.id)))
       if (left.length === 1) {
         await $.ui.close({ id: PANE })
