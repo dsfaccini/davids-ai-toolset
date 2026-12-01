@@ -16,6 +16,8 @@ At a Claude Code prompt:
 
 Answer `y` to add the marketplace, then pick a scope.
 
+It needs a Claude Code newer than 2.1.296, which lacks the `tool.run` event; it is tested on 2.1.332.
+
 ## Tools
 
 - `mcp__waiting-on-you__add`: `title`, plus optional `detail` (Markdown: the command, link or path), `unblocks` (what the agent does next), and either `options` (you pick one) or `textAnswer` (you type a value). Returns the item's id.
