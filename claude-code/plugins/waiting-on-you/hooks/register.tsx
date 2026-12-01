@@ -8,6 +8,11 @@ const TITLE = 'Waiting on you'
 const items = atom({ plugin: 'waiting-on-you', key: 'items' }, [], {
   shape: 'items-2',
 })
+// What the user has typed in each item's note field, by item id. The pane never
+// reads it while drawing, so typing does not redraw the pane.
+const notes = atom({ plugin: 'waiting-on-you', key: 'notes' }, {}, {
+  shape: 'notes-1',
+})
 
 const text = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
@@ -31,7 +36,9 @@ export const register: Register = on => {
         'Use it for anything you need from the user that does not block you right now: run a command, approve or merge something, plug in a device, pick between options, give a value.',
         'Chat text scrolls away while you keep working; the pane keeps the item in view until the user answers it.',
         'Use AskUserQuestion instead only when you cannot continue without the answer.',
-        'With neither options nor textAnswer, the user marks the item done. A prompt tells you when they do, with their answer.',
+        'Each option is a button. Without options or textAnswer, the item has a done button.',
+        'Every item also has a note field: the user can add a note to a button, or answer with the note alone.',
+        'A prompt tells you when the user answers, with the answer.',
         'Never ask for a secret this way: the answer lands in the transcript.',
         'Call resolve if you see the item done first, or it stops mattering.',
       ].join(' '),
@@ -57,7 +64,7 @@ export const register: Register = on => {
           },
           textAnswer: {
             type: 'boolean',
-            description: 'The user types a value. Ignored when options are given.',
+            description: 'The answer is a typed value: the item shows no done button. Ignored when options are given.',
           },
         },
         required: ['title'],
@@ -136,49 +143,60 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Button, Input, Markdown, Select, Text } = $.ui.resolve(e)
+    const { Box, Button, Input, Markdown, Text } = $.ui.resolve(e)
     const list = await read($, items)
 
-    const finish = async (item: WaitingItem, answer?: string) => {
+    const finish = async (item: WaitingItem, choice?: string, typed?: string) => {
+      const kept = await read($, notes)
+      const note = text(typed ?? kept[item.id])
+      if (choice === undefined && note === undefined && (typed !== undefined || item.textAnswer === true)) {
+        return
+      }
       const left = await read($, items)
       await update($, items, all => all.filter(one => one.id !== item.id))
+      await update($, notes, all => Object.fromEntries(Object.entries(all).filter(([id]) => id !== item.id)))
       if (left.length === 1) {
         await $.ui.close({ id: PANE })
       }
       const head = `on the "${TITLE}" pane: ${item.title} [${item.id}]`
-      await $.prompt.submit({
-        text: answer === undefined ? `The user marked done ${head}` : `The user answered ${head}\n${answer}`,
-      })
+      const lines =
+        choice === undefined
+          ? typed !== undefined || item.textAnswer === true
+            ? [`The user replied ${head}`, note]
+            : [`The user marked done ${head}`, note && `Note: ${note}`]
+          : [`The user picked "${choice}" ${head}`, note && `Note: ${note}`]
+      await $.prompt.submit({ text: lines.filter(line => line).join('\n') })
     }
 
     return (
       <Box flexDirection="column">
-        {list.length === 0 && <Text dimColor>Nothing waiting on you.</Text>}
+        {list.length === 0 ? (
+          <Text dimColor>Nothing waiting on you.</Text>
+        ) : (
+          <Text dimColor>Click a button. Keyboard: ctrl+x tab, then Tab or arrows, Enter.</Text>
+        )}
         {list.map(item => (
-          <Box flexDirection="column" marginBottom={1}>
-            <Box>
-              {item.options === undefined && item.textAnswer !== true && (
-                <Button key={item.id} label="done" onPress={() => finish(item)} />
-              )}
-              <Text bold> {item.title}</Text>
-            </Box>
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>{item.title}</Text>
             {item.detail !== undefined && <Markdown key={`detail-${item.id}`} text={item.detail} />}
-            {item.options !== undefined && (
-              <Select
-                key={`pick-${item.id}`}
-                options={item.options.map((option, i) => ({ key: `${i}`, value: option, label: option }))}
-                onSelect={value => finish(item, value)}
-              />
-            )}
-            {item.textAnswer === true && (
-              <Input
-                key={`text-${item.id}`}
-                placeholder="type, then Enter"
-                submitLabel="send"
-                onSubmit={value => (value.trim() === '' ? undefined : finish(item, value.trim()))}
-              />
-            )}
             {item.unblocks !== undefined && <Text dimColor>unblocks: {item.unblocks}</Text>}
+            <Box flexWrap="wrap" columnGap={1}>
+              {(item.options ?? (item.textAnswer === true ? [] : [undefined])).map((option, i) => (
+                <Button
+                  key={option === undefined ? item.id : `${item.id}-${i}`}
+                  label={option ?? 'done'}
+                  variant={option === undefined ? 'primary' : undefined}
+                  onPress={() => finish(item, option)}
+                />
+              ))}
+            </Box>
+            <Input
+              key={`note-${item.id}`}
+              placeholder={item.textAnswer === true ? 'your answer' : 'note, optional'}
+              submitLabel={item.textAnswer === true ? 'send' : 'send note alone'}
+              onInput={value => update($, notes, all => ({ ...all, [item.id]: value }))}
+              onSubmit={value => finish(item, undefined, value)}
+            />
           </Box>
         ))}
       </Box>

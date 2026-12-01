@@ -9,6 +9,9 @@ export type WaitingItem = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'waiting-on-you': { items: Shaped<WaitingItem[]> }
+    'waiting-on-you': {
+      items: Shaped<WaitingItem[]>
+      notes: Shaped<Record<string, string>>
+    }
   }
 }
