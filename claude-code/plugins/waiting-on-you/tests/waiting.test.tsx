@@ -180,3 +180,23 @@ test('a resumed session shows the items it left unanswered', async ($, on) => {
   expect(stored.size).toBe(0)
   await pane.unmount()
 })
+
+test('the system prompt gets the rule only where the add tool is offered', async ($, on) => {
+  on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'core', scope: 'shared' }] }))
+  const compose = (tools: string[]) =>
+    $.prompt.compose({
+      model: 'claude-opus-5-5',
+      promptModel: 'claude-opus-5-5',
+      surfaces: ['terminal'],
+      tools,
+      outputStyle: null,
+      traits: [],
+    })
+
+  const main = await compose(['Bash', 'mcp__waiting-on-you__add'])
+  const sub = await compose(['Bash'])
+
+  expect(main.sections.map(section => section.id)).toEqual(['intro', 'waiting-on-you:asking'])
+  expect(main.sections[1]?.text).toContain('Use AskUserQuestion only when you cannot continue without the answer.')
+  expect(sub.sections.map(section => section.id)).toEqual(['intro'])
+})

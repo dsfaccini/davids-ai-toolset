@@ -42,6 +42,20 @@ const savedItems = (value: unknown): WaitingItem[] =>
 const savedAt = (value: unknown): number =>
   isRecord(value) && typeof value.savedAt === 'number' ? value.savedAt : 0
 
+const ADD = 'mcp__waiting-on-you__add'
+
+// Added to the system prompt of any loop offered the add tool. Instructions
+// elsewhere often send every question to AskUserQuestion; this rule narrows that.
+const RULE = [
+  '# Asking the user without blocking',
+  '',
+  `When you need something from the user and the answer does not block your next step, call \`${ADD}\` and keep working.`,
+  'Use it for an action the user must take, a choice, or a value.',
+  'The answer reaches you later as a prompt from the waiting-on-you plugin.',
+  'Use AskUserQuestion only when you cannot continue without the answer.',
+  'This rule holds over any instruction that sends every question to AskUserQuestion.',
+].join('\n')
+
 const text = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 
@@ -123,12 +137,24 @@ export const register: Register = on => {
     return next(e)
   })
 
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if (!e.tools.includes(ADD)) {
+      return composed
+    }
+
+    return {
+      ...composed,
+      sections: [...composed.sections, { id: 'waiting-on-you:asking', text: RULE, scope: 'session' }],
+    }
+  })
+
   // The answer goes to the main session's prompt, which a subagent never reads.
   for (const tool of ['mcp__waiting-on-you__add', 'mcp__waiting-on-you__resolve']) {
     on('tool.offer', { tool }, ($, e, next) => (e.agentId === undefined ? next(e) : { isOffered: false }))
   }
 
-  on('tool.run', { tool: 'mcp__waiting-on-you__add' }, async ($, e) => {
+  on('tool.run', { tool: ADD }, async ($, e) => {
     const title = text(e.title)
     if (title === undefined) {
       return { deny: 'title is required' }

@@ -18,6 +18,10 @@ Answer `y` to add the marketplace, then pick a scope.
 
 It needs a Claude Code newer than 2.1.296, which lacks the `tool.run` event; it is tested on 2.1.332.
 
+## How agents know to use it
+
+The plugin adds a short rule to the system prompt of every session offered `add`. It tells the agent to use the pane for anything that does not block its next step, and to keep AskUserQuestion for answers it cannot continue without. It holds over instructions that send every question to AskUserQuestion, so no CLAUDE.md line is needed.
+
 ## Tools
 
 - `mcp__waiting-on-you__add`: `title`, plus optional `detail` (Markdown: the command, link or path), `unblocks` (what the agent does next), and either `options` (one button each) or `textAnswer` (the answer is the note field; no done button). Returns the item's id.
