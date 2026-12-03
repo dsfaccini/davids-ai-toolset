@@ -1,0 +1,6 @@
+{
+  "name": "agent-row-details",
+  "version": "0.1.0",
+  "description": "Adds each subagent's model and token count to its row in the agent list",
+  "author": { "name": "dsfaccini" }
+}

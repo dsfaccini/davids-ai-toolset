@@ -6,6 +6,11 @@
   },
   "plugins": [
     {
+      "name": "agent-row-details",
+      "source": "./claude-code/plugins/agent-row-details",
+      "description": "Adds each subagent's model and token count to its row in the agent list"
+    },
+    {
       "name": "last-message-time",
       "source": "./claude-code/plugins/last-message-time",
       "description": "Shows when the last message was sent, after a resume or a long idle"
