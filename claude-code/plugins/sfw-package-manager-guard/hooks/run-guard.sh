@@ -15,7 +15,7 @@
 
 set -u
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 REPO="dsfaccini/davids-ai-toolset"
 RELEASE_TAG="shell-guards-v${VERSION}"
 

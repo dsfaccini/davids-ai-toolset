@@ -10,7 +10,7 @@ if [ -f "$SHARED_RUNNER" ]; then
   exec bash "$SHARED_RUNNER" "$@"
 fi
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 REPO="dsfaccini/davids-ai-toolset"
 RELEASE_TAG="shell-guards-v${VERSION}"
 CACHE_DIR="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/shell-guards"
