@@ -70,12 +70,7 @@ FORCED=$(fixture_repo forced-refspec)
 git -C "$FORCED" remote add origin https://example.invalid/x.git
 git -C "$FORCED" config remote.origin.push '+refs/heads/main:refs/heads/main'
 check "$FORCED" 'git push origin' true
-# Known gap, asserted as the hook actually behaves: for a bare `git push` the hook takes the
-# `git rev-parse --abbrev-ref @{push}` fallback, which prints the unresolvable literal `@{push}`
-# once a push refspec is configured. That string is never validated against `git remote`, so
-# check_remote looks up remote.@{push}.push, finds nothing, and the hook exits before the
-# HEAD-branch scan that exists precisely for this case. Explicit-remote pushes are still caught.
-check "$FORCED" 'git push' false
+check "$FORCED" 'git push' true
 
 WILDCARD=$(fixture_repo wildcard-refspec)
 git -C "$WILDCARD" remote add origin https://example.invalid/x.git

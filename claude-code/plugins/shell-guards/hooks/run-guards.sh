@@ -1,49 +1,146 @@
 #!/usr/bin/env bash
-# Runs the guards in this folder over one PreToolUse payload. The first guard that denies
-# decides, and its reason is passed on in the protocol the harness speaks:
-#   default          -- reason on stderr plus {"decision":"deny"} JSON on stdout, exit 2
-#                       (Claude Code, Grok Build, mastracode, and the pi and opencode adapters)
-#   --protocol codex -- hookSpecificOutput JSON on stdout, exit 0
+# Runs the compiled shell-guards binary on the tool call arriving on stdin.
 #
-# Usage: run-guards.sh [--protocol codex] [guard file ...]
-# With no guard files it runs every guard. A guard that fails for any other reason (a missing
-# jq or python3, a crash) allows the command, as Claude Code treats a non-2 exit.
+# Usage: run-guards.sh [--protocol claude|codex|antigravity|json] [--no-cwd]
+#                      [--rule <name>] [--enable <name>] [--disable <name>]
+#                      [legacy-guard-filename ...]
+#
+# Binary resolution order:
+#   1. $SHELL_GUARDS_BIN (if set and executable)
+#   2. Local build in <plugin>/target/release/shell-guards (git clone / CI)
+#   3. `shell-guards` on PATH
+#   4. Cached release binary in ${XDG_CACHE_HOME:-$HOME/.cache}/shell-guards/
+#   5. Auto-download from GitHub Releases (SHA-256 verified)
+#   6. Local `cargo build --release --locked` fallback (if Cargo.toml and cargo exist)
+#
+# Fails open if the binary cannot be found or built.
+
 set -u
-HOOKS="$(cd "$(dirname "$0")" && pwd)"
 
-PROTOCOL=claude
-if [ "${1:-}" = "--protocol" ] && [ "${2:-}" = codex ]; then
-  PROTOCOL=codex
-  shift 2
-fi
+VERSION="0.2.0"
+REPO="dsfaccini/davids-ai-toolset"
+RELEASE_TAG="shell-guards-v${VERSION}"
 
-GUARDS=("$@")
-[ "${#GUARDS[@]}" -gt 0 ] || GUARDS=(
-  block-force-push.sh
-  block-busy-loop.sh
-  block-broad-pkill.sh
-  block-heavy-tests.sh
-  block-broad-typecheck.sh
-  disallow-recursive-delete.py
-)
+DIR="$(cd "$(dirname "$0")" && pwd)"
+PLUGIN_ROOT="$(cd "$DIR/.." && pwd)"
+CACHE_DIR="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/shell-guards"
+CACHED_BIN="$CACHE_DIR/shell-guards-${VERSION}"
 
-INPUT=$(cat)
-
-for guard in "${GUARDS[@]}"; do
-  case "$guard" in
-    *.py) interpreter=python3 ;;
-    *) interpreter=bash ;;
+detect_target() {
+  local os arch
+  os=$(uname -s)
+  arch=$(uname -m)
+  case "$os:$arch" in
+    Darwin:arm64|Darwin:aarch64) echo "aarch64-apple-darwin" ;;
+    Darwin:x86_64) echo "x86_64-apple-darwin" ;;
+    Linux:x86_64|Linux:amd64) echo "x86_64-unknown-linux-gnu" ;;
+    Linux:aarch64|Linux:arm64) echo "aarch64-unknown-linux-gnu" ;;
+    *) return 1 ;;
   esac
-  reason=$(printf '%s' "$INPUT" | "$interpreter" "$HOOKS/$guard" 2>&1 >/dev/null)
-  [ $? -eq 2 ] || continue
+}
 
-  if [ "$PROTOCOL" = codex ]; then
-    jq -nc --arg reason "$reason" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $reason}}'
-    exit 0
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
   fi
-  printf '%s\n' "$reason" >&2
-  jq -nc --arg reason "$reason" '{decision: "deny", reason: $reason}' 2>/dev/null || true
-  exit 2
-done
+}
 
-exit 0
+download_binary() {
+  [ "${SHELL_GUARDS_NO_DOWNLOAD:-0}" = "1" ] && return 1
+  command -v curl >/dev/null 2>&1 || return 1
+  command -v tar >/dev/null 2>&1 || return 1
+
+  local target asset base_url tmpdir archive expected actual
+  target=$(detect_target) || return 1
+  asset="shell-guards-${target}.tar.gz"
+  base_url="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
+
+  mkdir -p "$CACHE_DIR" 2>/dev/null || return 1
+  tmpdir=$(mktemp -d "$CACHE_DIR/.dl.XXXXXX" 2>/dev/null) || return 1
+  archive="$tmpdir/$asset"
+
+  if ! curl -fsSL --connect-timeout 10 --max-time 60 -o "$archive" "${base_url}/${asset}" 2>/dev/null; then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  expected=""
+  if [ -f "$DIR/checksums.txt" ]; then
+    expected=$(awk -v f="$asset" '$2 == f || $2 == ("*" f) { print $1; exit }' "$DIR/checksums.txt")
+  fi
+  if [ -z "$expected" ]; then
+    if curl -fsSL --connect-timeout 10 --max-time 30 -o "$tmpdir/checksums.txt" "${base_url}/checksums.txt" 2>/dev/null; then
+      expected=$(awk -v f="$asset" '$2 == f || $2 == ("*" f) { print $1; exit }' "$tmpdir/checksums.txt")
+    fi
+  fi
+  if [ -z "$expected" ]; then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  actual=$(sha256_file "$archive") || { rm -rf "$tmpdir"; return 1; }
+  if [ "$actual" != "$expected" ]; then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  if ! tar -xzf "$archive" -C "$tmpdir" 2>/dev/null || [ ! -f "$tmpdir/shell-guards" ]; then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  chmod +x "$tmpdir/shell-guards" 2>/dev/null || true
+  mv -f "$tmpdir/shell-guards" "$CACHED_BIN" 2>/dev/null || { rm -rf "$tmpdir"; return 1; }
+  rm -rf "$tmpdir"
+  return 0
+}
+
+resolve_binary() {
+  if [ -n "${SHELL_GUARDS_BIN:-}" ] && [ -x "$SHELL_GUARDS_BIN" ]; then
+    printf '%s\n' "$SHELL_GUARDS_BIN"
+    return 0
+  fi
+  if [ -x "$PLUGIN_ROOT/target/release/shell-guards" ]; then
+    printf '%s\n' "$PLUGIN_ROOT/target/release/shell-guards"
+    return 0
+  fi
+  local on_path
+  if on_path=$(command -v shell-guards 2>/dev/null) && [ -x "$on_path" ]; then
+    printf '%s\n' "$on_path"
+    return 0
+  fi
+  if [ -x "$CACHED_BIN" ]; then
+    printf '%s\n' "$CACHED_BIN"
+    return 0
+  fi
+  if download_binary && [ -x "$CACHED_BIN" ]; then
+    printf '%s\n' "$CACHED_BIN"
+    return 0
+  fi
+  if [ -f "$PLUGIN_ROOT/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+    if cargo build --release --locked --manifest-path "$PLUGIN_ROOT/Cargo.toml" >/dev/null 2>&1 \
+      && [ -x "$PLUGIN_ROOT/target/release/shell-guards" ]; then
+      printf '%s\n' "$PLUGIN_ROOT/target/release/shell-guards"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+fail_open() {
+  local prev="" arg
+  for arg in "$@"; do
+    if [ "$prev" = "--protocol" ] && { [ "$arg" = "antigravity" ] || [ "$arg" = "agy" ]; }; then
+      printf '{"decision":"allow"}\n'
+      exit 0
+    fi
+    prev="$arg"
+  done
+  exit 0
+}
+
+BIN=$(resolve_binary) || fail_open "$@"
+exec "$BIN" pre-tool-use "$@"

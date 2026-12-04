@@ -42,7 +42,7 @@ export function guardReason(
         child.on('error', () => done(undefined))
         child.on('close', (code) => done(code === 2 ? stderr.trim() || 'Blocked by shell-guards.' : undefined))
         child.stdin.on('error', () => {})
-        child.stdin.end(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd }))
+        child.stdin.end(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: cwd ?? null }))
     })
 }
 

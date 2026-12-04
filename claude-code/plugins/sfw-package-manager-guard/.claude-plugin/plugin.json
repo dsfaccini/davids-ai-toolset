@@ -1,0 +1,21 @@
+{
+  "name": "sfw-package-manager-guard",
+  "version": "0.1.0",
+  "description": "PreToolUse guard that blocks package installs bypassing Socket Firewall (sfw) shims: path-invoked package managers, PATH overrides, and python/python3 -m pip install/download/wheel.",
+  "author": {
+    "name": "David Faccini",
+    "url": "https://github.com/dsfaccini"
+  },
+  "repository": "https://github.com/dsfaccini/davids-ai-toolset",
+  "license": "MIT",
+  "keywords": [
+    "hooks",
+    "guards",
+    "socket-firewall",
+    "sfw",
+    "pip",
+    "npm",
+    "supply-chain",
+    "pre-tool-use"
+  ]
+}

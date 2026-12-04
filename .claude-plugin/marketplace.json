@@ -16,9 +16,14 @@
       "description": "Shows when the last message was sent, after a resume or a long idle"
     },
     {
+      "name": "sfw-package-manager-guard",
+      "source": "./claude-code/plugins/sfw-package-manager-guard",
+      "description": "Blocks package installs bypassing Socket Firewall shims: path-invoked package managers, PATH overrides, and python/python3 -m pip installs"
+    },
+    {
       "name": "shell-guards",
       "source": "./claude-code/plugins/shell-guards",
-      "description": "Blocks force pushes, busy-wait loops, broad process kills, recursive deletes outside approved roots, and whole-suite test and type-check runs in pydantic-ai"
+      "description": "Compiled PreToolUse guards: blocks force pushes, busy-wait loops, broad process kills, unapproved recursive deletes, secret reads, git --no-verify, headless claude -p, manual uv.lock/drizzle meta edits, heavy pydantic-ai checks, and (opt-in) unshimmed package installs"
     },
     {
       "name": "waiting-on-you",

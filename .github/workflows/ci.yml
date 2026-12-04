@@ -10,12 +10,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
       - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: 1.4.0
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 22
+
+      - name: Rust shell-guards tests and release build
+        run: |
+          cargo test --manifest-path claude-code/plugins/shell-guards/Cargo.toml --locked
+          cargo build --release --manifest-path claude-code/plugins/shell-guards/Cargo.toml --locked
 
       - name: Shell tests
         run: |

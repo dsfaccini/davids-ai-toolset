@@ -1,0 +1,16 @@
+{
+  "sfw-package-manager-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "^run_command$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ./run-guard.sh --protocol antigravity",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

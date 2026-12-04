@@ -8,7 +8,7 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 | --- | --- | --- |
 | `skills/<name>/` | Agent Skills (`SKILL.md`), for any harness that reads them | `npx skills add dsfaccini/davids-ai-toolset` |
 | `claude-code/plugins/<name>/` | Claude Code plugins: mods, hooks, commands, subagents. Code that several harnesses share lives here too | `/plugin install <name> --marketplace dsfaccini/davids-ai-toolset` |
-| `<harness>/<name>/` | Extensions and hooks for one other harness (`codex`, `pi`, `opencode`, ...), which may run code from a Claude Code plugin | See the item's README |
+| `<harness>/<name>/` | Extensions and hooks for one other harness (`antigravity`, `codex`, `pi`, `opencode`, ...), which may run code from a Claude Code plugin | See the item's README |
 
 ## Index
 
@@ -21,8 +21,14 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 
 - [agent-row-details](claude-code/plugins/agent-row-details): adds each subagent's model and token count to its row in the agent list.
 - [last-message-time](claude-code/plugins/last-message-time): shows when the last message was sent, after a resume or a long idle.
-- [shell-guards](claude-code/plugins/shell-guards): blocks force pushes, busy-wait loops, broad process kills, unapproved recursive deletes, and whole-suite test and type-check runs in pydantic-ai. Also installs into Grok Build, Codex and mastracode.
+- [sfw-package-manager-guard](claude-code/plugins/sfw-package-manager-guard): blocks package installs bypassing Socket Firewall (`sfw`) shims, including path-invoked package managers, `PATH=` overrides, and `python`/`python3 -m pip install|download|wheel`. Also installs into Grok Build, Codex, Antigravity and mastracode.
+- [shell-guards](claude-code/plugins/shell-guards): compiled PreToolUse guards blocking force pushes, busy-wait loops, broad process kills, unapproved recursive deletes, secret reads, `git --no-verify`, headless `claude -p`, manual `uv.lock`/drizzle meta edits, whole-suite test/typecheck runs in `pydantic-ai`, and (opt-in) unshimmed package installs. Also installs into Grok Build, Codex, Antigravity, pi, opencode2 and mastracode.
 - [waiting-on-you](claude-code/plugins/waiting-on-you): a pane of actions and questions the agent is waiting on you for; it keeps working, and hears your answer when you give it.
+
+### Antigravity plugins
+
+- [sfw-package-manager-guard](antigravity/sfw-package-manager-guard): native Antigravity plugin blocking package installs that bypass Socket Firewall shims.
+- [shell-guards](antigravity/shell-guards): native Antigravity plugin running `shell-guards` before shell and file tool calls.
 
 ### pi extensions
 
@@ -35,3 +41,5 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 ### Codex hooks
 
 - [duplicate-thread-guard](codex/duplicate-thread-guard): stops an agent from creating the same Codex app task twice.
+- [sfw-package-manager-guard](codex/sfw-package-manager-guard): Codex `PreToolUse` hook config blocking unshimmed package installs.
+- [shell-guards](codex/shell-guards): Codex `PreToolUse` hook config running `shell-guards`.
