@@ -16,7 +16,7 @@ At a Claude Code prompt:
 
 Answer `y` to add the marketplace, then pick a scope.
 
-It needs a Claude Code newer than 2.1.296, which lacks the `tool.run` event; it is tested on 2.1.332.
+It needs Claude Code 2.1.336 or newer, which adds transcript-kept plugin state (`lasts: 'transcript'`); it is tested on 2.1.336.
 
 ## How agents know to use it
 
@@ -30,8 +30,8 @@ The plugin adds a short rule to the system prompt of every session offered `add`
 ## Where it shows
 
 - The pane docks beside the chat in the terminal's fullscreen layout. It opens by itself from 144 columns wide; below that, press **show** on the line above the prompt.
-- Clicks register in the fullscreen layout. From the keyboard, ctrl+x then tab moves into the pane; Tab or the arrows move between buttons and fields, and Enter presses.
-- Unanswered items come back when you resume the session, for up to 30 days.
+- Clicks register in the fullscreen layout. From the keyboard, ctrl+x then tab moves into the pane; Tab and Shift+Tab move between buttons and fields, Up and Down scroll, and Enter presses.
+- Unanswered items stay in the transcript, so they come back on resume, compaction, fork, and backgrounding.
 - Subagents are not offered the tools: an answer goes to the main session, which a subagent never reads.
 - Answers land in the transcript, so never use it for a secret.
 

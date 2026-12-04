@@ -29,7 +29,7 @@ jobs:
 
       - name: Claude Code plugins
         run: |
-          npm install -g @anthropic-ai/claude-code@2.1.332
+          npm install -g @anthropic-ai/claude-code@2.1.336
           claude plugin validate .
           for p in claude-code/plugins/*/; do
             claude plugin validate "$p"

@@ -21,10 +21,33 @@ const mountPane = ($: TestEngine) =>
     },
   })
 
-// Stands in for the engine: records each prompt the plugin submits and each pane it closes,
-// and keeps the plugin's store in `stored`.
-const engine = (on: Hooks, stored = new Map<string, unknown>()) => {
+type TestMessage = {
+  role: 'user' | 'assistant'
+  text: string
+  toolUses: {
+    tool_use_id: string
+    tool: string
+    input: Record<string, unknown>
+    isError?: true
+  }[]
+}
+
+// Stands in for the engine: records each prompt the plugin submits and each pane it opens/closes,
+// keeps the plugin's store in `stored`, and serves `messages` for `session.messages`.
+const engine = (
+  on: Hooks,
+  {
+    stored = new Map<string, unknown>(),
+    sessionId = 'session-1',
+    messages = [],
+  }: {
+    stored?: Map<string, unknown>
+    sessionId?: string
+    messages?: TestMessage[]
+  } = {},
+) => {
   const submitted: string[] = []
+  const opened: string[] = []
   const closed: string[] = []
   on('store.get', (_, e) => ({ value: stored.get(e.key) }))
   on('store.set', (_, e) => {
@@ -39,7 +62,11 @@ const engine = (on: Hooks, stored = new Map<string, unknown>()) => {
   })
   on('store.keys', () => ({ value: [...stored.keys()] }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__waiting-on-you__${e.name}` } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+
+    return { value: { isPlaced: true } }
+  })
   on('ui.close', (_, e) => {
     closed.push(e.id)
 
@@ -51,10 +78,11 @@ const engine = (on: Hooks, stored = new Map<string, unknown>()) => {
     return { text: e.text }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: 'session-1' }))
+  on('session.id', () => ({ value: sessionId }))
+  on('session.messages', () => ({ value: messages }))
   on('clock.now', () => ({ value: 10_000_000_000 }))
 
-  return { submitted, closed, stored }
+  return { submitted, opened, closed, stored }
 }
 
 test('an added item shows in the band and pane; done tells the agent', async ($, on) => {
@@ -163,22 +191,109 @@ test('a subagent is not offered the tools', async ($, on) => {
   expect(sub.isOffered).toBe(false)
 })
 
-test('a resumed session shows the items it left unanswered', async ($, on) => {
+test('a resumed session migrates legacy stored items into transcript state and drops expired keys', async ($, on) => {
   const stored = new Map<string, unknown>([
     ['items:session-1', { savedAt: 9_999_000_000, items: [{ id: 'old001', title: 'Plug in the SD card' }] }],
     ['items:gone', { savedAt: 0, items: [{ id: 'old002', title: 'Expired' }] }],
   ])
-  const { submitted } = engine(on, stored)
+  const { submitted, opened } = engine(on, { stored })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
-  expect([...stored.keys()]).toEqual(['items:session-1'])
+  expect(stored.size).toBe(0)
+  expect(opened).toEqual(['waiting-on-you'])
   const pane = await mountPane($)
   expect((await pane.find({ type: 'Text', text: /SD card/ }))?.text).toBe('Plug in the SD card')
   await pane.press({ key: 'old001' })
 
   expect(submitted).toEqual(['The user marked done on the "Waiting on you" pane: Plug in the SD card [old001]'])
-  expect(stored.size).toBe(0)
   await pane.unmount()
+})
+
+test('a resumed session with transcript-kept items opens the pane right away', async ($, on) => {
+  const { opened } = engine(on)
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_0000kept01', title: 'Approve the deploy' })
+  opened.length = 0
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  expect(opened).toEqual(['waiting-on-you'])
+  const pane = await mountPane($)
+  expect((await pane.find({ type: 'Text', text: /Approve the deploy/ }))?.text).toBe('Approve the deploy')
+  await pane.unmount()
+})
+
+test('a session continued under a new id recovers open items by replaying session messages', async ($, on) => {
+  const stored = new Map<string, unknown>([
+    [
+      'items:old-session',
+      {
+        savedAt: 9_999_000_000,
+        items: [{ id: 'fwd001', title: 'Upgrade the server now?', options: ['Later', 'Now'] }],
+      },
+    ],
+  ])
+  const messages: TestMessage[] = [
+    {
+      role: 'assistant',
+      text: '',
+      toolUses: [
+        { tool_use_id: 'toolu_0000done01', tool: 'mcp__waiting-on-you__add', input: { title: 'Answered item' } },
+        { tool_use_id: 'toolu_0000resv01', tool: 'mcp__waiting-on-you__add', input: { title: 'Resolved item' } },
+        { tool_use_id: 'toolu_0000err001', tool: 'mcp__waiting-on-you__add', input: { title: 'Denied add' }, isError: true },
+        {
+          tool_use_id: 'toolu_0000fwd001',
+          tool: 'mcp__waiting-on-you__add',
+          input: { title: 'Upgrade the server now?', options: ['Later', 'Now'], unblocks: 'deploy test' },
+        },
+      ],
+    },
+    {
+      role: 'assistant',
+      text: '',
+      toolUses: [{ tool_use_id: 'toolu_0000r1', tool: 'mcp__waiting-on-you__resolve', input: { id: 'resv01' } }],
+    },
+    {
+      role: 'user',
+      text: [
+        'The waiting-on-you plugin sent a message:',
+        'The user marked done on the "Waiting on you" pane: Answered item [done01]',
+        '',
+        'This is how Claude Code surfaces a prompt a plugin submits between turns.',
+      ].join('\n'),
+      toolUses: [],
+    },
+  ]
+
+  const { submitted, opened } = engine(on, { stored, sessionId: 'new-session', messages })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  expect(opened).toEqual(['waiting-on-you'])
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: /Answered item/ })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: /Resolved item/ })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: /Denied add/ })).toBeUndefined()
+  expect((await pane.find({ type: 'Text', text: /Upgrade the server/ }))?.text).toBe('Upgrade the server now?')
+  await pane.press({ key: 'fwd001-0' })
+
+  expect(submitted).toEqual(['The user picked "Later" on the "Waiting on you" pane: Upgrade the server now? [fwd001]'])
+  await pane.unmount()
+})
+
+test('items updates are marked lasts: transcript', async ($, on) => {
+  const keptFlags: Array<string | undefined> = []
+  on('state.set', (_, e, next) => {
+    if (e.plugin === 'waiting-on-you' && e.key === 'items') {
+      keptFlags.push(e.lasts)
+    }
+
+    return next(e)
+  })
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_0000abc123', title: 'Check CI' })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__resolve', id: 'abc123' })
+
+  expect(keptFlags).toEqual(['transcript', 'transcript'])
 })
 
 test('the system prompt gets the rule only where the add tool is offered', async ($, on) => {

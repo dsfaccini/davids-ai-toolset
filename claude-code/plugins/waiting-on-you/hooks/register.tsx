@@ -14,21 +14,10 @@ const notes = atom({ plugin: 'waiting-on-you', key: 'notes' }, {}, {
   shape: 'notes-1',
 })
 
-// Unanswered items outlive the process under the session's id, so a resume
-// shows them again. Kept for a month at most.
+// One-time migration and expiry cleanup for items stored under the session id.
 const SAVED_FOR_MS = 30 * 24 * 60 * 60 * 1000
 
 const savedKey = async ($: EngineInterface) => `items:${await $.session.id()}`
-
-const save = async ($: EngineInterface) => {
-  const list = await read($, items)
-  const key = await savedKey($)
-  if (list.length === 0) {
-    await $.store.delete(key)
-  } else {
-    await $.store.set(key, { savedAt: await $.clock.now(), items: list })
-  }
-}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -43,6 +32,7 @@ const savedAt = (value: unknown): number =>
   isRecord(value) && typeof value.savedAt === 'number' ? value.savedAt : 0
 
 const ADD = 'mcp__waiting-on-you__add'
+const RESOLVE = 'mcp__waiting-on-you__resolve'
 
 // Added to the system prompt of any loop offered the add tool. Instructions
 // elsewhere often send every question to AskUserQuestion; this rule narrows that.
@@ -68,6 +58,69 @@ const texts = (value: unknown): string[] | undefined => {
   return list.length > 0 ? list : undefined
 }
 
+const toItem = (id: string, input: Readonly<Record<string, unknown>>): WaitingItem | undefined => {
+  const title = text(input.title)
+  if (title === undefined) {
+    return undefined
+  }
+  const options = texts(input.options)
+
+  return {
+    id,
+    title,
+    detail: text(input.detail),
+    unblocks: text(input.unblocks),
+    options,
+    textAnswer: options === undefined && input.textAnswer === true ? true : undefined,
+  }
+}
+
+type SessionMessage = {
+  role: string
+  text: string
+  toolUses: readonly {
+    tool_use_id: string
+    tool: string
+    input: unknown
+    isError?: boolean
+  }[]
+}
+
+const ANSWER_LINE = new RegExp(`^The user (?:marked done|replied|picked ".*") on the "${TITLE}" pane: .+ \\[([^\\]\\s]+)\\]$`)
+
+const fromMessages = (messages: readonly SessionMessage[]): WaitingItem[] => {
+  const open = new Map<string, WaitingItem>()
+  for (const message of messages) {
+    if (message.role === 'assistant') {
+      for (const use of message.toolUses) {
+        if (use.isError === true || !isRecord(use.input)) {
+          continue
+        }
+        if (use.tool === ADD) {
+          const item = toItem(use.tool_use_id.slice(-6), use.input)
+          if (item !== undefined) {
+            open.set(item.id, item)
+          }
+        } else if (use.tool === RESOLVE) {
+          const id = text(use.input.id)
+          if (id !== undefined) {
+            open.delete(id)
+          }
+        }
+      }
+    } else if (message.role === 'user') {
+      for (const line of message.text.split('\n')) {
+        const match = ANSWER_LINE.exec(line)
+        if (match?.[1] !== undefined) {
+          open.delete(match[1])
+        }
+      }
+    }
+  }
+
+  return [...open.values()]
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const now = await $.clock.now()
@@ -76,9 +129,24 @@ export const register: Register = on => {
         await $.store.delete(key)
       }
     }
-    const restored = savedItems(await $.store.get(await savedKey($)))
-    if (restored.length > 0 && (await read($, items)).length === 0) {
-      await update($, items, () => restored)
+    if ((await read($, items)).length === 0) {
+      const key = await savedKey($)
+      const fromStore = savedItems(await $.store.get(key))
+      const restored =
+        fromStore.length > 0
+          ? fromStore
+          : await $.session
+              .messages()
+              .then(fromMessages)
+              .catch(() => [])
+      if (restored.length > 0) {
+        await update($, items, () => restored, { lasts: 'transcript' })
+      }
+      if (fromStore.length > 0) {
+        await $.store.delete(key)
+      }
+    }
+    if ((await read($, items)).length > 0) {
       void $.ui.open({ id: PANE, title: TITLE })
     }
     await $.tool.register({
@@ -155,21 +223,11 @@ export const register: Register = on => {
   }
 
   on('tool.run', { tool: ADD }, async ($, e) => {
-    const title = text(e.title)
-    if (title === undefined) {
+    const item = toItem(e.tool_use_id.slice(-6), e)
+    if (item === undefined) {
       return { deny: 'title is required' }
     }
-    const options = texts(e.options)
-    const item: WaitingItem = {
-      id: e.tool_use_id.slice(-6),
-      title,
-      detail: text(e.detail),
-      unblocks: text(e.unblocks),
-      options,
-      textAnswer: options === undefined && e.textAnswer === true ? true : undefined,
-    }
-    await update($, items, list => [...list, item])
-    await save($)
+    await update($, items, list => [...list, item], { lasts: 'transcript' })
     void $.ui.open({ id: PANE, title: TITLE })
 
     return {
@@ -177,14 +235,13 @@ export const register: Register = on => {
     }
   })
 
-  on('tool.run', { tool: 'mcp__waiting-on-you__resolve' }, async ($, e) => {
+  on('tool.run', { tool: RESOLVE }, async ($, e) => {
     const id = text(e.id)
     const list = await read($, items)
     if (!list.some(item => item.id === id)) {
       return { deny: `no item ${id ?? ''} on the pane` }
     }
-    await update($, items, all => all.filter(item => item.id !== id))
-    await save($)
+    await update($, items, all => all.filter(item => item.id !== id), { lasts: 'transcript' })
     if (list.length === 1) {
       await $.ui.close({ id: PANE })
     }
@@ -220,8 +277,7 @@ export const register: Register = on => {
         return
       }
       const left = await read($, items)
-      await update($, items, all => all.filter(one => one.id !== item.id))
-      await save($)
+      await update($, items, all => all.filter(one => one.id !== item.id), { lasts: 'transcript' })
       await update($, notes, all => Object.fromEntries(Object.entries(all).filter(([id]) => id !== item.id)))
       if (left.length === 1) {
         await $.ui.close({ id: PANE })
@@ -241,7 +297,7 @@ export const register: Register = on => {
         {list.length === 0 ? (
           <Text dimColor>Nothing waiting on you.</Text>
         ) : (
-          <Text dimColor>Click a button. Keyboard: ctrl+x tab, then Tab or arrows, Enter.</Text>
+          <Text dimColor>Click a button. Keyboard: ctrl+x tab, then Tab / Shift+Tab, Enter.</Text>
         )}
         {list.map(item => (
           <Box flexDirection="column" marginTop={1}>
