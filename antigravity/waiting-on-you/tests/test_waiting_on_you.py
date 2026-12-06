@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for Antigravity waiting-on-you plugin."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = PLUGIN_DIR / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+import hook  # noqa: E402
+import mcp_server  # noqa: E402
+import statusline  # noqa: E402
+import store  # noqa: E402
+
+
+class WaitingOnYouTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.tmpdir.name)
+        self.state_file = self.tmp / "state.json"
+        self.old_env = dict(os.environ)
+        os.environ["WAITING_ON_YOU_STATE_FILE"] = str(self.state_file)
+        os.environ["WAITING_ON_YOU_SKIP_HERDR"] = "1"
+        os.environ["HERDR_PANE_ID"] = "w1:p1"
+        os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self.old_env)
+        self.tmpdir.cleanup()
+
+    def test_add_list_resolve_lifecycle(self) -> None:
+        item = store.add_item(
+            title="Approve PR #42",
+            detail="gh pr review 42 --approve",
+            unblocks="merge and release",
+            options=("Approved", "Hold"),
+            conversation_id="conv-1",
+        )
+        self.assertEqual(len(item.id), 6)
+        self.assertEqual(item.options, ("Approved", "Hold"))
+        self.assertFalse(item.text_answer)
+
+        listed = store.list_items(conversation_id="conv-1")
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0].id, item.id)
+
+        removed = store.resolve_item(item.id)
+        self.assertIsNotNone(removed)
+        self.assertEqual(store.list_items(conversation_id="conv-1"), [])
+        self.assertIsNone(store.resolve_item(item.id))
+
+    def test_answer_formatting_matches_claude_plugin(self) -> None:
+        action = store.add_item(title="Plug in SD card", conversation_id="conv-1")
+        self.assertEqual(
+            store.format_answer_message(action),
+            f'The user marked done on the "Waiting on you" pane: Plug in SD card [{action.id}]',
+        )
+        self.assertEqual(
+            store.format_answer_message(action, note="slot 2"),
+            f'The user marked done on the "Waiting on you" pane: Plug in SD card [{action.id}]\nNote: slot 2',
+        )
+
+        choice_item = store.add_item(
+            title="Pick color",
+            options=("peach", "mauve"),
+            conversation_id="conv-1",
+        )
+        self.assertEqual(
+            store.format_answer_message(choice_item, choice="peach", note="nice contrast"),
+            f'The user picked "peach" on the "Waiting on you" pane: Pick color [{choice_item.id}]\nNote: nice contrast',
+        )
+
+        text_item = store.add_item(title="Enter host alias", text_answer=True, conversation_id="conv-1")
+        with self.assertRaises(ValueError):
+            store.format_answer_message(text_item)
+        self.assertEqual(
+            store.format_answer_message(text_item, note="box-2"),
+            f'The user replied on the "Waiting on you" pane: Enter host alias [{text_item.id}]\nbox-2',
+        )
+
+    def test_hook_delivers_queued_answer_on_stop_and_pre_invocation(self) -> None:
+        hook.handle_hook(
+            {
+                "hookEventName": "SessionStart",
+                "conversationId": "conv-42",
+                "cwd": "/tmp/work",
+            }
+        )
+        item = store.add_item(title="Run migration")
+        self.assertEqual(item.conversation_id, "conv-42")
+
+        _, _, mode = store.answer_item(item.id, note="done on staging")
+        self.assertEqual(mode, "queued")
+
+        stop_out = hook.handle_hook(
+            {
+                "hookEventName": "Stop",
+                "conversationId": "conv-42",
+                "terminationReason": "NO_TOOL_CALL",
+            }
+        )
+        self.assertEqual(stop_out.get("decision"), "continue")
+        reason = stop_out.get("reason")
+        self.assertIsInstance(reason, str)
+        assert isinstance(reason, str)
+        self.assertIn(f"Run migration [{item.id}]", reason)
+        self.assertIn("Note: done on staging", reason)
+
+        # Drained once; subsequent Stop returns empty dict.
+        self.assertEqual(
+            hook.handle_hook(
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "conv-42",
+                    "terminationReason": "NO_TOOL_CALL",
+                }
+            ),
+            {},
+        )
+
+        # PreInvocation injects userMessage when an answer was queued.
+        item2 = store.add_item(title="Merge release PR", conversation_id="conv-42")
+        store.answer_item(item2.id)
+        pre_out = hook.handle_hook(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-42",
+            }
+        )
+        steps = pre_out.get("injectSteps")
+        self.assertIsInstance(steps, list)
+        assert isinstance(steps, list)
+        self.assertEqual(len(steps), 1)
+        self.assertIn(f"Merge release PR [{item2.id}]", str(steps[0]))
+
+    def test_statusline_renders_open_items_and_hides_when_empty(self) -> None:
+        self.assertEqual(statusline.render_statusline({"conversation_id": "conv-9"}), "")
+        store.add_item(title="Approve deploy", conversation_id="conv-9")
+        rendered = statusline.render_statusline({"conversation_id": "conv-9"}, shortcut="prefix+y")
+        self.assertIn("1 waiting on you", rendered)
+        self.assertIn("Approve deploy", rendered)
+        self.assertIn("prefix+y", rendered)
+
+    def test_mcp_stdio_ndjson_and_content_length(self) -> None:
+        env = dict(os.environ)
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "add", "arguments": {"title": "Check CI"}},
+            },
+        ]
+        stdin_data = "\n".join(json.dumps(req) for req in requests) + "\n"
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "mcp_server.py")],
+            input=stdin_data,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=True,
+        )
+        responses = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+        self.assertEqual(len(responses), 3)
+        self.assertEqual(responses[0]["id"], 1)
+        tool_names = [t["name"] for t in responses[1]["result"]["tools"]]
+        self.assertEqual(tool_names, ["add", "resolve", "list"])
+        add_text = responses[2]["result"]["content"][0]["text"]
+        self.assertIn("Added as ", add_text)
+
+        # Also test Content-Length framing for resolve.
+        added_id = add_text.split("Added as ")[1].split(".")[0]
+        res_req = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "resolve", "arguments": {"id": added_id}},
+            }
+        ).encode("utf-8")
+        framed = f"Content-Length: {len(res_req)}\r\n\r\n".encode("ascii") + res_req
+        proc2 = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "mcp_server.py")],
+            input=framed,
+            capture_output=True,
+            env=env,
+            timeout=10,
+            check=True,
+        )
+        self.assertTrue(proc2.stdout.startswith(b"Content-Length:"))
+        body = proc2.stdout.split(b"\r\n\r\n", 1)[1]
+        res_resp = json.loads(body.decode("utf-8"))
+        self.assertEqual(res_resp["result"]["content"][0]["text"], f"Removed {added_id}.")
+
+    def test_herdr_sync_and_idle_prompt_delivery(self) -> None:
+        log_file = self.tmp / "herdr.log"
+        fake_herdr = self.tmp / "herdr"
+        fake_herdr.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$@" >> "{log_file}"\n'
+            'if [ "$1" = "agent" ] && [ "$2" = "get" ]; then\n'
+            '  echo \'{"result":{"agent":{"agent_status":"idle"}}}\'\n'
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_herdr.chmod(fake_herdr.stat().st_mode | stat.S_IXUSR)
+
+        os.environ.pop("WAITING_ON_YOU_SKIP_HERDR", None)
+        os.environ["HERDR_BIN_PATH"] = str(fake_herdr)
+
+        item = store.add_item(title="Plug in key", conversation_id="conv-7")
+        _, _, mode = store.answer_item(item.id)
+        self.assertEqual(mode, "prompt")
+        self.assertEqual(store.drain_pending_answers(conversation_id="conv-7"), [])
+
+        logged = log_file.read_text(encoding="utf-8").splitlines()
+        self.assertIn("pane report-metadata w1:p1 --source waiting-on-you --token waiting_on_you=1", logged)
+        self.assertIn("pane report-metadata w1:p1 --source waiting-on-you --clear-token waiting_on_you", logged)
+        self.assertTrue(any(line.startswith("agent prompt w1:p1 The user marked done") for line in logged))
+
+    def test_popup_cli_subcommands(self) -> None:
+        item = store.add_item(
+            title="Pick deploy target",
+            detail="staging or prod",
+            options=("staging", "prod"),
+            conversation_id="conv-cli",
+        )
+        env = dict(os.environ)
+
+        listed = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "popup.py"), "list", "--all"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=True,
+        )
+        self.assertIn(item.id, listed.stdout)
+        self.assertIn("Pick deploy target", listed.stdout)
+
+        answered = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "popup.py"),
+                "answer",
+                item.id,
+                "--choice",
+                "staging",
+                "--note",
+                "verify first",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=True,
+        )
+        self.assertIn(f"Answered [{item.id}]", answered.stdout)
+        pending = store.drain_pending_answers(conversation_id="conv-cli")
+        self.assertEqual(len(pending), 1)
+        self.assertIn('The user picked "staging"', pending[0].text)
+        self.assertIn("Note: verify first", pending[0].text)
+
+
+if __name__ == "__main__":
+    unittest.main()

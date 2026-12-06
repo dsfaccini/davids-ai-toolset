@@ -1,0 +1,38 @@
+{
+  "waiting-on-you": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook.py",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook.py",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*waiting[-_]on[-_]you.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook.py",
+        "timeout": 10
+      }
+    ]
+  }
+}
