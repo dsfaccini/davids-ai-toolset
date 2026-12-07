@@ -53,12 +53,12 @@ def _copy_to_clipboard(text: str) -> str:
 
 
 def _prompt_line(stdscr: curses.window, prompt: str, initial: str = "") -> str | None:
-    height, width = stdscr.getmaxyx()
     buf = list(initial)
     curses.curs_set(1)
     stdscr.timeout(-1)
     try:
         while True:
+            height, width = stdscr.getmaxyx()
             stdscr.move(height - 1, 0)
             stdscr.clrtoeol()
             prefix = f"{prompt}: "
@@ -67,6 +67,8 @@ def _prompt_line(stdscr: curses.window, prompt: str, initial: str = "") -> str |
             stdscr.addnstr(height - 1, 0, prefix + shown, width - 1)
             stdscr.refresh()
             ch = stdscr.get_wch()
+            if ch == curses.KEY_RESIZE:
+                continue
             if ch in ("\n", "\r", curses.KEY_ENTER):
                 return "".join(buf).strip()
             if ch == "\x1b":
@@ -233,7 +235,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         )
 
         key = stdscr.getch()
-        if key == -1:
+        if key in (-1, curses.KEY_RESIZE):
             continue
         flash = ""
 

@@ -1,7 +1,7 @@
 {
   "name": "waiting-on-you",
   "displayName": "Waiting on You",
-  "description": "Non-blocking actions and questions for the user: MCP tools, statusline summary, and a herdr popup TUI.",
+  "description": "Non-blocking actions and questions for the user: MCP tools, statusline summary, and a herdr pane TUI.",
   "version": "0.1.0",
   "author": {
     "name": "David Faccini",

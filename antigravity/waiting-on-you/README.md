@@ -8,7 +8,7 @@ Because `agy` CLI has no native TUI side-pane mod API, this plugin combines:
 - **Always-on rule** (`rules/AGENTS.md`) instructing the agent to use `waiting-on-you` for non-blocking asks and reserve `ask_question` for blockers.
 - **Lifecycle hooks** (`hooks.json`) delivering queued answers on `Stop` / `PreInvocation` when the agent is mid-turn.
 - **`/statusline` script** (`scripts/statusline.py`) showing `<N> waiting on you · <title> · prefix+y` beneath the built-in status bar.
-- **Herdr popup TUI & CLI** (`scripts/popup.py`) to inspect and answer open items across the focused pane or all panes, delivering immediately via `herdr agent prompt` when idle or queuing for the `Stop` hook while working, and syncing the `waiting_on_you` pane token to herdr so panes/tabs/workspaces show the peach indicator dot.
+- **Herdr pane TUI & CLI** (`scripts/popup.py`) to inspect and answer open items across the originating pane or all panes, delivering immediately via `herdr agent prompt` when idle or queuing for the `Stop` hook while working, and syncing the `waiting_on_you` pane token to herdr so panes/tabs/workspaces show the peach indicator dot.
 
 ## Install
 
@@ -32,18 +32,16 @@ ln -s /path/to/davids-ai-toolset/antigravity/waiting-on-you ~/.gemini/config/plu
 }
 ```
 
-3. Bind the popup TUI in `~/.config/herdr/config.toml`:
+3. Bind the TUI as a temporary pane in `~/.config/herdr/config.toml` (using `type = "pane"` keeps herdr tab/workspace navigation and native drag-select copy working while open, and `prefix+z` unzooms it beside the agent pane):
 
 ```toml
 [[keys.command]]
 key = "prefix+y"
-type = "popup"
+type = "pane"
 command = "python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py"
-width = "80%"
-height = "70%"
 ```
 
-## Popup keys
+## TUI keys
 
 - `↑`/`↓` or `j`/`k`: select item
 - `Enter`: mark done (or pick first option / prompt for text answer)

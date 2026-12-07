@@ -276,6 +276,36 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertIn('The user picked "staging"', pending[0].text)
         self.assertIn("Note: verify first", pending[0].text)
 
+    def test_current_herdr_pane_prefers_active_pane_env(self) -> None:
+        os.environ["HERDR_PANE_ID"] = "w1:p99"
+        os.environ["HERDR_ACTIVE_PANE_ID"] = "w1:p2"
+        store.record_pane_session("w1:p2", "conv-from-store", "/tmp/work")
+
+        # When herdr is skipped, falls back to recorded pane_sessions for HERDR_ACTIVE_PANE_ID.
+        self.assertEqual(store.current_herdr_pane(), ("w1:p2", "conv-from-store"))
+
+        # When herdr is available, queries `herdr agent get <HERDR_ACTIVE_PANE_ID>`.
+        log_file = self.tmp / "herdr-active.log"
+        fake_herdr = self.tmp / "herdr-active"
+        fake_herdr.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$@" >> "{log_file}"\n'
+            'if [ "$1" = "agent" ] && [ "$2" = "get" ] && [ "$3" = "w1:p2" ]; then\n'
+            '  echo \'{"result":{"agent":{"agent_session":{"value":"conv-from-herdr"}}}}\'\n'
+            "  exit 0\n"
+            "fi\n"
+            'echo \'{"result":{"pane":{"pane_id":"w1:p99"}}}\'\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_herdr.chmod(fake_herdr.stat().st_mode | stat.S_IXUSR)
+        os.environ.pop("WAITING_ON_YOU_SKIP_HERDR", None)
+        os.environ["HERDR_BIN_PATH"] = str(fake_herdr)
+
+        self.assertEqual(store.current_herdr_pane(), ("w1:p2", "conv-from-herdr"))
+        logged = log_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(logged, ["agent get w1:p2"])
+
 
 if __name__ == "__main__":
     unittest.main()

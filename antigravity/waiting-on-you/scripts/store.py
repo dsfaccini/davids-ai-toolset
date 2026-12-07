@@ -425,7 +425,7 @@ def format_answer_message(
     return "\n".join(lines)
 
 
-def _herdr_pane_status(pane_id: str) -> str | None:
+def _herdr_pane_agent(pane_id: str) -> dict[str, object] | None:
     herdr = _herdr_bin()
     if herdr is None:
         return None
@@ -451,9 +451,24 @@ def _herdr_pane_status(pane_id: str) -> str | None:
     if not isinstance(result, dict):
         return None
     agent = result.get("agent")
-    if not isinstance(agent, dict):
-        return None
-    return clean_text(agent.get("agent_status"))
+    return agent if isinstance(agent, dict) else None
+
+
+def _herdr_pane_status(pane_id: str) -> str | None:
+    agent = _herdr_pane_agent(pane_id)
+    return clean_text(agent.get("agent_status")) if agent is not None else None
+
+
+def _herdr_pane_conversation_id(pane_id: str) -> str | None:
+    agent = _herdr_pane_agent(pane_id)
+    if agent is not None:
+        session = agent.get("agent_session")
+        if isinstance(session, dict):
+            conv_id = clean_text(session.get("value"))
+            if conv_id is not None:
+                return conv_id
+    with _locked_state() as (_path, state):
+        return clean_text(state.pane_sessions.get(pane_id, {}).get("conversationId"))
 
 
 def _send_herdr_prompt(pane_id: str, text: str) -> bool:
@@ -565,7 +580,14 @@ def drain_pending_answers(
 
 
 def current_herdr_pane() -> tuple[str | None, str | None]:
-    """Return (pane_id, conversation_id) for the focused herdr pane, if any."""
+    """Return (pane_id, conversation_id) for the originating or focused herdr pane."""
+    # Herdr sets HERDR_ACTIVE_PANE_ID to the pane that was focused before spawning a
+    # keys.command binding (e.g. type = "pane" or type = "popup"). Prefer it over
+    # `herdr pane current`, which points at the temporary overlay pane itself.
+    active_pane = clean_text(os.environ.get("HERDR_ACTIVE_PANE_ID"))
+    if active_pane is not None:
+        return active_pane, _herdr_pane_conversation_id(active_pane)
+
     herdr = _herdr_bin()
     if herdr is None:
         return clean_text(os.environ.get("HERDR_PANE_ID")), clean_text(
