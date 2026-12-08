@@ -31,6 +31,10 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 - [shell-guards](antigravity/shell-guards): native Antigravity plugin running `shell-guards` before shell and file tool calls.
 - [waiting-on-you](antigravity/waiting-on-you): native Antigravity plugin for non-blocking user asks via MCP tools, `/statusline`, lifecycle hooks, and a herdr pane TUI.
 
+### Pax plugins
+
+- [waiting-on-you](pax/waiting-on-you): native Pax (`pydantic-ai-pax`) drop-in plugin for non-blocking user asks with agent tools, status-bar summary, `/woy` command, native image attachments, and the shared herdr pane TUI.
+
 ### pi extensions
 
 - [shell-guards](pi/shell-guards): runs shell-guards before every pi `bash` call.

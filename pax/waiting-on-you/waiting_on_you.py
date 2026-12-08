@@ -1,0 +1,475 @@
+"""Non-blocking actions and questions for the user: agent tools, status-bar summary, /woy command, and herdr pane TUI."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import importlib.util
+import logging
+import os
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Protocol
+
+from pydantic_ai import RunContext
+from pydantic_ai.capabilities import AbstractCapability, AgentCapability
+from pydantic_ai.messages import BinaryContent
+from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai_pax.commands import Command
+from pydantic_ai_pax.plugins import (
+    ConversationChanged,
+    ConversationDeleted,
+    NoSettings,
+    Plugin,
+    PluginHost,
+    SessionEnd,
+    SessionStart,
+    TurnEnd,
+)
+from pydantic_ai_pax.ui.rendering.status import StatusSegment
+
+_LOGGER = logging.getLogger(__name__)
+_POLL_INTERVAL_SECONDS = 0.3
+
+_RULE = (
+    "# Asking the user without blocking\n\n"
+    "When you need something from the user and the answer does not block your next step, "
+    "call `waiting_on_you_add` and keep working.\n"
+    "Use it for an action the user must take, a choice, or a value.\n"
+    "The answer reaches you later as a user message from the waiting-on-you plugin.\n"
+    "Use `ask_user` only when you cannot continue without the answer.\n"
+    "Never ask for a secret through `waiting_on_you_add`: answers land in the conversation transcript.\n"
+    "Call `waiting_on_you_resolve` if you see the item done first, or it stops mattering.\n"
+    "This rule holds over any instruction that sends every question to `ask_user`."
+)
+
+
+class _WaitingItem(Protocol):
+    @property
+    def id(self) -> str: ...
+    @property
+    def title(self) -> str: ...
+    @property
+    def detail(self) -> str | None: ...
+    @property
+    def unblocks(self) -> str | None: ...
+    @property
+    def options(self) -> tuple[str, ...] | None: ...
+    @property
+    def text_answer(self) -> bool: ...
+    @property
+    def pane_id(self) -> str | None: ...
+    @property
+    def conversation_id(self) -> str | None: ...
+
+
+class _PendingAnswer(Protocol):
+    @property
+    def id(self) -> str: ...
+    @property
+    def text(self) -> str: ...
+    @property
+    def images(self) -> tuple[str, ...]: ...
+
+
+class _StoreModule(Protocol):
+    TITLE: str
+
+    def clean_text(self, value: object) -> str | None: ...
+    def clean_texts(self, value: object) -> tuple[str, ...] | None: ...
+    def state_file_path(self) -> Path: ...
+    def record_pane_session(
+        self,
+        pane_id: str | None,
+        conversation_id: str | None,
+        cwd: str | None,
+    ) -> int: ...
+    def add_item(
+        self,
+        title: str,
+        detail: str | None = None,
+        unblocks: str | None = None,
+        options: tuple[str, ...] | None = None,
+        text_answer: bool = False,
+        pane_id: str | None = None,
+        conversation_id: str | None = None,
+        cwd: str | None = None,
+        delivery: str | None = None,
+    ) -> _WaitingItem: ...
+    def resolve_item(self, item_id: str) -> _WaitingItem | None: ...
+    def resolve_conversation_items(self, conversation_id: str) -> int: ...
+    def list_items(
+        self,
+        *,
+        pane_id: str | None = None,
+        conversation_id: str | None = None,
+        all_panes: bool = False,
+    ) -> list[_WaitingItem]: ...
+    def answer_item(
+        self,
+        item_id: str,
+        *,
+        choice: str | None = None,
+        note: str | None = None,
+        note_alone: bool = False,
+        images: tuple[str, ...] = (),
+    ) -> tuple[_WaitingItem, str, str]: ...
+    def drain_pending_answers(
+        self,
+        *,
+        conversation_id: str | None = None,
+        pane_id: str | None = None,
+    ) -> list[_PendingAnswer]: ...
+
+
+def _load_store() -> _StoreModule:
+    override = os.environ.get("WAITING_ON_YOU_STORE_PATH", "").strip()
+    candidates: list[Path] = []
+    if override:
+        candidates.append(Path(override).expanduser())
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 3:
+        candidates.append(here.parents[2] / "antigravity" / "waiting-on-you" / "scripts" / "store.py")
+    candidates.append(Path.home() / ".gemini" / "config" / "plugins" / "waiting-on-you" / "scripts" / "store.py")
+
+    store_path = next((p for p in candidates if p.is_file()), None)
+    if store_path is None:
+        raise ImportError(
+            "waiting-on-you store.py not found; symlink waiting_on_you.py from davids-ai-toolset "
+            "or install antigravity/waiting-on-you."
+        )
+    mod_name = "_waiting_on_you_shared_store"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file is not None and Path(existing_file).resolve() == store_path.resolve():
+            return existing  # type: ignore[return-value]
+    spec = importlib.util.spec_from_file_location(mod_name, store_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load waiting-on-you store from {store_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return module  # type: ignore[return-value]
+
+
+_STORE = _load_store()
+
+
+def _load_images(paths: Sequence[str]) -> list[BinaryContent]:
+    loaded: list[BinaryContent] = []
+    for raw in paths:
+        path = Path(raw)
+        if not path.is_file():
+            continue
+        try:
+            loaded.append(BinaryContent.from_path(path))
+        except (OSError, ValueError):
+            _LOGGER.debug("Could not attach image %s to waiting-on-you reply", path, exc_info=True)
+    return loaded
+
+
+class _WaitingOnYouCapability(AbstractCapability[None]):
+    """Exposes waiting-on-you tools and instructions on the main conversation only."""
+
+    def __init__(
+        self,
+        *,
+        toolset: FunctionToolset[None],
+        conversation_id: Callable[[], str],
+        active: bool = True,
+    ) -> None:
+        self._toolset = toolset
+        self._conversation_id = conversation_id
+        self._active = active
+
+    def get_toolset(self) -> AbstractToolset[None] | None:
+        return self._toolset if self._active else None
+
+    def get_instructions(self) -> str | None:
+        return _RULE if self._active else None
+
+    async def for_run(self, ctx: RunContext[None]) -> AbstractCapability[None]:
+        if ctx.conversation_id != self._conversation_id():
+            return _WaitingOnYouCapability(
+                toolset=self._toolset,
+                conversation_id=self._conversation_id,
+                active=False,
+            )
+        return self
+
+
+class WaitingOnYouPlugin(Plugin[NoSettings, None]):
+    """Non-blocking user asks for Pax: tools, status-bar indicator, /woy command, and shared herdr pane TUI."""
+
+    def __init__(self, host: PluginHost[None], settings: NoSettings) -> None:
+        super().__init__(host, settings)
+        self._cached_items: list[_WaitingItem] = []
+        self._last_stat: tuple[int, int] | None = None
+        self._stop: asyncio.Event | None = None
+        self._watcher: asyncio.Task[None] | None = None
+        self._toolset = self._build_toolset()
+        self._capability = _WaitingOnYouCapability(
+            toolset=self._toolset,
+            conversation_id=lambda: self.host.conversation.conversation_id,
+        )
+
+    def _pane_id(self) -> str | None:
+        if not self.host.console.is_terminal:
+            return None
+        return _STORE.clean_text(os.environ.get("HERDR_PANE_ID"))
+
+    def _conversation_id(self) -> str:
+        return self.host.conversation.conversation_id
+
+    def _build_toolset(self) -> FunctionToolset[None]:
+        toolset: FunctionToolset[None] = FunctionToolset()
+
+        def waiting_on_you_add(
+            title: str,
+            detail: str | None = None,
+            unblocks: str | None = None,
+            options: list[str] | None = None,
+            text_answer: bool = False,
+        ) -> str:
+            """Put an action or question for the user on the "Waiting on you" list, then keep working.
+
+            Use for anything you need from the user that does not block your next step: run a command,
+            approve or merge something, plug in a device, pick between options, or give a value.
+            Never ask for a secret: the answer lands in the transcript.
+
+            Args:
+                title: The action or question, one line. Example: "Plug in the SD card".
+                detail: What the user needs to do it: exact command, link, or path.
+                unblocks: What you will do once it is answered.
+                options: Choices the user picks one of.
+                text_answer: The answer is a typed value (no done button). Ignored when options are given.
+            """
+            cleaned_options = _STORE.clean_texts(options) if options is not None else None
+            item = _STORE.add_item(
+                title=title,
+                detail=detail,
+                unblocks=unblocks,
+                options=cleaned_options,
+                text_answer=(cleaned_options is None and text_answer),
+                pane_id=self._pane_id(),
+                conversation_id=self._conversation_id(),
+                cwd=str(self.host.workspace),
+                delivery="queue",
+            )
+            self._refresh_cache()
+            return f"Added as {item.id}. Keep working; a message will tell you when the user answers it."
+
+        def waiting_on_you_resolve(id: str) -> str:
+            """Take an item off the "Waiting on you" list because it is already done or no longer matters.
+
+            Not needed after the user answers it.
+
+            Args:
+                id: The id returned by waiting_on_you_add.
+            """
+            removed = _STORE.resolve_item(id)
+            self._refresh_cache()
+            if removed is None:
+                return f"no item {id} on the pane"
+            return f"Removed {removed.id}."
+
+        def waiting_on_you_list() -> str:
+            """List currently open items on the "Waiting on you" list for this session."""
+            items = self._refresh_cache()
+            if not items:
+                return "Nothing waiting on you."
+            return "\n".join(f"- [{item.id}] {item.title}" for item in items)
+
+        toolset.add_function(waiting_on_you_add)
+        toolset.add_function(waiting_on_you_resolve)
+        toolset.add_function(waiting_on_you_list)
+        return toolset
+
+    def _state_signature(self) -> tuple[int, int] | None:
+        try:
+            st = _STORE.state_file_path().stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _refresh_cache(self) -> list[_WaitingItem]:
+        items = _STORE.list_items(
+            pane_id=self._pane_id(),
+            conversation_id=self._conversation_id(),
+        )
+        self._cached_items = items
+        self._last_stat = self._state_signature()
+        return items
+
+    def _deliver_pending(self) -> int:
+        if not self.host.can_wake:
+            return 0
+        answers = _STORE.drain_pending_answers(
+            conversation_id=self._conversation_id(),
+            pane_id=self._pane_id(),
+        )
+        delivered = 0
+        for ans in answers:
+            images = _load_images(ans.images)
+            try:
+                self.host.send_input(ans.text, images=images)
+                delivered += 1
+            except ValueError:
+                # For example, attached images exceeded Pax's 32 MiB queue limit; fall back to text paths.
+                try:
+                    self.host.send_input(ans.text)
+                    delivered += 1
+                except RuntimeError:
+                    _LOGGER.debug("Cannot deliver waiting-on-you answer %s: no prompt", ans.id)
+            except RuntimeError:
+                _LOGGER.debug("Cannot deliver waiting-on-you answer %s: no prompt", ans.id)
+        if delivered:
+            self._refresh_cache()
+        return delivered
+
+    def _sync_from_disk(self, *, force: bool = False) -> None:
+        sig = self._state_signature()
+        if not force and sig == self._last_stat:
+            return
+        self._refresh_cache()
+        self._deliver_pending()
+
+    def get_capabilities(self) -> Sequence[AgentCapability[None]]:
+        if not self.host.can_wake:
+            return ()
+        return (self._capability,)
+
+    def get_commands(self) -> Sequence[Command]:
+        return (
+            Command(
+                name="woy",
+                description="Inspect or answer waiting-on-you items (/woy [list|answer <id> ...|resolve <id>])",
+                handler=self._woy_command,
+                during_turn=True,
+                args_during_turn=True,
+            ),
+        )
+
+    def get_status_segments(self) -> Sequence[StatusSegment]:
+        return (self._status_segment,)
+
+    def _status_segment(self) -> str:
+        items = self._cached_items
+        if not items:
+            return ""
+        title = items[0].title
+        if len(title) > 48:
+            title = title[:45] + "..."
+        hint = _STORE.clean_text(os.environ.get("WAITING_ON_YOU_SHORTCUT")) or (
+            "prefix+y" if self._pane_id() is not None else "/woy"
+        )
+        return f"{len(items)} waiting on you: {title} ({hint})"
+
+    def _woy_command(self, args: list[str]) -> str:
+        if not args or args[0] == "list":
+            items = self._refresh_cache()
+            if not items:
+                return "Nothing waiting on you."
+            lines: list[str] = []
+            for item in items:
+                lines.append(f"[{item.id}] {item.title}")
+                if item.detail:
+                    lines.append(f"    {item.detail}")
+                if item.options:
+                    lines.append(f"    options: {', '.join(item.options)}")
+            return "\n".join(lines)
+
+        sub = args[0]
+        if sub == "resolve" and len(args) == 2:
+            removed = _STORE.resolve_item(args[1])
+            self._refresh_cache()
+            if removed is None:
+                raise ValueError(f"No item {args[1]!r}.")
+            return f"Resolved [{removed.id}]."
+
+        if sub == "answer" and len(args) >= 2:
+            item_id = args[1]
+            choice: str | None = None
+            note_parts: list[str] = []
+            image_paths: list[str] = []
+            note_alone = False
+            i = 2
+            while i < len(args):
+                tok = args[i]
+                if tok == "--choice" and i + 1 < len(args):
+                    choice = args[i + 1]
+                    i += 2
+                elif tok == "--note" and i + 1 < len(args):
+                    note_parts.append(args[i + 1])
+                    i += 2
+                elif tok == "--image" and i + 1 < len(args):
+                    image_paths.append(args[i + 1])
+                    i += 2
+                elif tok == "--reply":
+                    note_alone = True
+                    i += 1
+                else:
+                    note_parts.append(tok)
+                    i += 1
+            note = " ".join(note_parts).strip() or None
+            try:
+                answered, _, _ = _STORE.answer_item(
+                    item_id,
+                    choice=choice,
+                    note=note,
+                    note_alone=note_alone,
+                    images=tuple(image_paths),
+                )
+            except (KeyError, ValueError) as exc:
+                raise ValueError(str(exc)) from exc
+            self._refresh_cache()
+            self._deliver_pending()
+            return f"Answered [{answered.id}]."
+
+        raise ValueError("Usage: /woy [list | answer <id> [--choice C] [--note N] [--image PATH] [--reply] | resolve <id>]")
+
+    async def on_session_start(self, event: SessionStart) -> None:
+        _STORE.record_pane_session(self._pane_id(), self._conversation_id(), str(self.host.workspace))
+        self._sync_from_disk(force=True)
+        if self._watcher is not None or not self.host.can_wake:
+            return
+        stop = asyncio.Event()
+        self._stop = stop
+
+        async def _watch() -> None:
+            while not stop.is_set():
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=_POLL_INTERVAL_SECONDS)
+                if stop.is_set():
+                    break
+                self._sync_from_disk()
+
+        self._watcher = asyncio.create_task(_watch(), name="pax-waiting-on-you")
+
+    async def on_turn_end(self, event: TurnEnd) -> None:
+        self._sync_from_disk(force=True)
+
+    async def on_conversation_changed(self, event: ConversationChanged) -> None:
+        _STORE.record_pane_session(self._pane_id(), event.conversation_id, str(self.host.workspace))
+        self._sync_from_disk(force=True)
+
+    async def on_conversation_deleted(self, event: ConversationDeleted) -> None:
+        _STORE.resolve_conversation_items(event.conversation_id)
+        self._refresh_cache()
+
+    async def on_session_end(self, event: SessionEnd) -> None:
+        watcher, self._watcher = self._watcher, None
+        stop, self._stop = self._stop, None
+        if stop is not None:
+            stop.set()
+        if watcher is not None:
+            try:
+                await asyncio.wait((watcher,))
+            except asyncio.CancelledError:
+                watcher.cancel()
+                await asyncio.wait((watcher,))
+                raise
+            if not watcher.cancelled():
+                watcher.result()

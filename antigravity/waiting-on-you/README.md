@@ -46,8 +46,9 @@ command = "python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py"
 - `↑`/`↓` or `j`/`k`: select item
 - `Enter`: mark done (or pick first option / prompt for text answer)
 - `1`-`9`: pick numbered option
-- `n`: add/edit optional note (or submit text answer)
-- `r`: reply with note alone
+- `n`: add/edit optional note (or submit text answer); press `Ctrl+V` while typing to attach a clipboard image
+- `Ctrl+V`: attach a clipboard image to the selected item (via `cc-clip paste`, `pngpaste`, `wl-paste`, or `xclip`)
+- `r`: reply with note/image alone
 - `d`: dismiss/resolve without prompting
 - `c`: copy detail to clipboard
 - `a`: toggle focused pane vs all panes
@@ -57,7 +58,7 @@ command = "python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py"
 
 ```sh
 python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py list --all
-python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py answer <id> [--choice "..."] [--note "..."]
+python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py answer <id> [--choice "..."] [--note "..."] [--image /path/to/img.png]
 python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py resolve <id>
 ```
 

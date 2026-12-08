@@ -27,8 +27,13 @@ import store  # noqa: E402
 
 
 class _FakeWindow:
-    def __init__(self, events: list[int | Callable[[], int]]) -> None:
+    def __init__(
+        self,
+        events: list[int | Callable[[], int]],
+        wch_events: list[str | int] | None = None,
+    ) -> None:
         self._events = list(events)
+        self._wch_events = list(wch_events or [])
         self.getch_calls = 0
 
     def timeout(self, _delay: int) -> None:
@@ -39,6 +44,12 @@ class _FakeWindow:
 
     def getmaxyx(self) -> tuple[int, int]:
         return (24, 80)
+
+    def move(self, _y: int, _x: int) -> None:
+        pass
+
+    def clrtoeol(self) -> None:
+        pass
 
     def attron(self, _attr: int) -> None:
         pass
@@ -58,6 +69,11 @@ class _FakeWindow:
             raise AssertionError("TUI requested input after it should have exited")
         event = self._events.pop(0)
         return event() if callable(event) else event
+
+    def get_wch(self) -> str | int:
+        if not self._wch_events:
+            raise AssertionError("TUI prompt requested key after wch_events exhausted")
+        return self._wch_events.pop(0)
 
 
 class WaitingOnYouTest(unittest.TestCase):
@@ -344,8 +360,14 @@ class WaitingOnYouTest(unittest.TestCase):
         logged = log_file.read_text(encoding="utf-8").splitlines()
         self.assertEqual(logged, ["agent get w1:p2"])
 
-    def _run_fake_tui(self, events: list[int | Callable[[], int]], *, initial_all: bool = False) -> _FakeWindow:
-        win = _FakeWindow(events)
+    def _run_fake_tui(
+        self,
+        events: list[int | Callable[[], int]],
+        *,
+        wch_events: list[str | int] | None = None,
+        initial_all: bool = False,
+    ) -> _FakeWindow:
+        win = _FakeWindow(events, wch_events=wch_events)
         with (
             mock.patch.object(curses, "curs_set"),
             mock.patch.object(curses, "use_default_colors"),
@@ -391,6 +413,82 @@ class WaitingOnYouTest(unittest.TestCase):
         win2 = self._run_fake_tui([ord("a"), ord("\n")])
         self.assertEqual(win2.getch_calls, 2)
         self.assertEqual(store.list_items(all_panes=True), [])
+
+    def test_tui_ctrl_v_pastes_image_via_cc_clip_in_list_and_prompt(self) -> None:
+        img1 = self.tmp / "shot1.png"
+        img2 = self.tmp / "shot2.png"
+        img1.write_bytes(b"\x89PNG\r\n\x1a\n")
+        img2.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        counter_file = self.tmp / "paste-count"
+        fake_cc_clip = fake_bin / "cc-clip"
+        fake_cc_clip.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "paste" ]; then\n'
+            f'  if [ ! -f "{counter_file}" ]; then\n'
+            f'    echo 1 > "{counter_file}"\n'
+            f'    echo "{img1}"\n'
+            "  else\n"
+            f'    echo "{img2}"\n'
+            "  fi\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        fake_cc_clip.chmod(fake_cc_clip.stat().st_mode | stat.S_IXUSR)
+        os.environ["PATH"] = f"{fake_bin}:{os.environ.get('PATH', '')}"
+
+        # Ctrl+V on main view attaches img1, then `r` sends an image-only reply.
+        item1 = store.add_item(title="Show error screenshot", text_answer=True, conversation_id="conv-img")
+        win1 = self._run_fake_tui([22, ord("r")])
+        self.assertEqual(win1.getch_calls, 2)
+        pending1 = store.drain_pending_answers(conversation_id="conv-img")
+        self.assertEqual(len(pending1), 1)
+        self.assertEqual(pending1[0].images, (str(img1),))
+        self.assertIn(f"Image: {img1}", pending1[0].text)
+        self.assertIn(item1.id, pending1[0].text)
+
+        # Ctrl+V inside `_prompt_line` attaches img2 alongside typed text.
+        item2 = store.add_item(title="Explain screenshot", text_answer=True, conversation_id="conv-img")
+        win2 = self._run_fake_tui([ord("n")], wch_events=["o", "k", "\x16", "\n"])
+        self.assertEqual(win2.getch_calls, 1)
+        pending2 = store.drain_pending_answers(conversation_id="conv-img")
+        self.assertEqual(len(pending2), 1)
+        self.assertEqual(pending2[0].images, (str(img2),))
+        self.assertIn("ok", pending2[0].text)
+        self.assertIn(f"Image: {img2}", pending2[0].text)
+        self.assertIn(item2.id, pending2[0].text)
+
+    def test_queue_delivery_skips_herdr_prompt_and_preserves_images(self) -> None:
+        log_file = self.tmp / "herdr-queue.log"
+        fake_herdr = self.tmp / "herdr-queue"
+        fake_herdr.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$@" >> "{log_file}"\n'
+            'if [ "$1" = "agent" ] && [ "$2" = "get" ]; then\n'
+            '  echo \'{"result":{"agent":{"agent_status":"idle"}}}\'\n'
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_herdr.chmod(fake_herdr.stat().st_mode | stat.S_IXUSR)
+        os.environ.pop("WAITING_ON_YOU_SKIP_HERDR", None)
+        os.environ["HERDR_BIN_PATH"] = str(fake_herdr)
+
+        img = self.tmp / "pax-shot.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        item = store.add_item(title="Check UI", conversation_id="conv-pax", delivery="queue")
+        _, _, mode = store.answer_item(item.id, note="see attached", images=(str(img),))
+        self.assertEqual(mode, "queued")
+
+        pending = store.drain_pending_answers(conversation_id="conv-pax")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0].images, (str(img),))
+        logged = log_file.read_text(encoding="utf-8").splitlines()
+        self.assertFalse(any(line.startswith("agent prompt") for line in logged))
 
 
 if __name__ == "__main__":

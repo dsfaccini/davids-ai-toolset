@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import curses
 import os
+import secrets
 import shutil
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -52,8 +54,80 @@ def _copy_to_clipboard(text: str) -> str:
     return "Clipboard helper unavailable."
 
 
-def _prompt_line(stdscr: curses.window, prompt: str, initial: str = "") -> str | None:
+def _paste_clipboard_image(out_dir: Path | None = None) -> tuple[str | None, str]:
+    target_dir = out_dir if out_dir is not None else store.images_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    cc_clip = shutil.which("cc-clip")
+    if cc_clip is not None:
+        cmd = [cc_clip, "paste"]
+        if store.clean_text(os.environ.get("CC_CLIP_OUT_DIR")) is None:
+            cmd.extend(["--out-dir", str(target_dir)])
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                pasted = store.clean_text(proc.stdout)
+                if pasted is not None:
+                    return pasted, f"Attached image ({Path(pasted).name})."
+                return None, "cc-clip returned no image path."
+            err = store.clean_text(proc.stderr) or store.clean_text(proc.stdout) or "No image in clipboard."
+            return None, err
+        except (OSError, subprocess.SubprocessError):
+            return None, "cc-clip paste failed."
+
+    dest = target_dir / f"paste-{int(time.time())}-{secrets.token_hex(3)}.png"
+    pngpaste = shutil.which("pngpaste")
+    if pngpaste is not None:
+        try:
+            proc = subprocess.run(
+                [pngpaste, str(dest)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
+                return str(dest), f"Attached image ({dest.name})."
+            dest.unlink(missing_ok=True)
+            return None, "No image in clipboard."
+        except (OSError, subprocess.SubprocessError):
+            dest.unlink(missing_ok=True)
+            return None, "pngpaste failed."
+
+    for tool in (["wl-paste", "--type", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]):
+        if shutil.which(tool[0]) is not None:
+            try:
+                proc_bin = subprocess.run(
+                    tool,
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                if proc_bin.returncode == 0 and proc_bin.stdout:
+                    dest.write_bytes(proc_bin.stdout)
+                    return str(dest), f"Attached image ({dest.name})."
+                return None, "No image in clipboard."
+            except (OSError, subprocess.SubprocessError):
+                return None, f"{tool[0]} paste failed."
+
+    return None, "Image paste unavailable."
+
+
+def _prompt_line(
+    stdscr: curses.window,
+    prompt: str,
+    initial: str = "",
+    *,
+    attached_images: list[str] | None = None,
+) -> str | None:
     buf = list(initial)
+    status_note = ""
     curses.curs_set(1)
     stdscr.timeout(-1)
     try:
@@ -61,7 +135,9 @@ def _prompt_line(stdscr: curses.window, prompt: str, initial: str = "") -> str |
             height, width = stdscr.getmaxyx()
             stdscr.move(height - 1, 0)
             stdscr.clrtoeol()
-            prefix = f"{prompt}: "
+            img_tag = f" [{len(attached_images)} img]" if attached_images else ""
+            note_tag = f" ({status_note})" if status_note else ""
+            prefix = f"{prompt}{img_tag}{note_tag}: "
             avail = max(1, width - len(prefix) - 1)
             shown = "".join(buf)[-avail:]
             stdscr.addnstr(height - 1, 0, prefix + shown, width - 1)
@@ -73,6 +149,15 @@ def _prompt_line(stdscr: curses.window, prompt: str, initial: str = "") -> str |
                 return "".join(buf).strip()
             if ch == "\x1b":
                 return None
+            if ch == "\x16" and attached_images is not None:
+                pasted_path, msg = _paste_clipboard_image()
+                if pasted_path is not None:
+                    attached_images.append(pasted_path)
+                    status_note = ""
+                else:
+                    status_note = msg
+                continue
+            status_note = ""
             if ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
                 if buf:
                     buf.pop()
@@ -88,6 +173,7 @@ def _draw_tui(
     items: list[store.WaitingItem],
     selected: int,
     notes: dict[str, str],
+    images: dict[str, list[str]],
     *,
     show_all: bool,
     pane_id: str | None,
@@ -127,8 +213,14 @@ def _draw_tui(
         item = items[idx]
         marker = "▸ " if idx == selected else "  "
         pane_tag = f" ({item.pane_id})" if show_all and item.pane_id else ""
-        note_tag = " [note]" if notes.get(item.id) else ""
-        line = f"{marker}[{item.id}] {item.title}{pane_tag}{note_tag}"
+        badges: list[str] = []
+        if notes.get(item.id):
+            badges.append("note")
+        item_imgs = images.get(item.id)
+        if item_imgs:
+            badges.append(f"{len(item_imgs)} img")
+        badge_tag = f" [{', '.join(badges)}]" if badges else ""
+        line = f"{marker}[{item.id}] {item.title}{pane_tag}{badge_tag}"
         attr = curses.A_REVERSE | curses.A_BOLD if idx == selected else curses.A_NORMAL
         try:
             stdscr.addnstr(y, 1, line.ljust(width - 2), width - 2, attr)
@@ -182,12 +274,17 @@ def _draw_tui(
         y += 1
         put_wrapped(f"Note: {saved_note}", curses.A_DIM)
 
+    saved_images = images.get(current.id)
+    if saved_images and y < max_body_y:
+        y += 1
+        put_wrapped("Images: " + ", ".join(Path(p).name for p in saved_images), curses.A_DIM)
+
     if current.options is not None:
-        footer = " 1-9: pick · n: note · r: reply note alone · d: dismiss · c: copy · a: all · q: close "
+        footer = " 1-9: pick · n: note · ^V: img · r: reply alone · d: dismiss · c: copy · a: all · q: close "
     elif current.text_answer:
-        footer = " Enter/n: reply · d: dismiss · c: copy detail · a: all panes · q/Esc: close "
+        footer = " Enter/n: reply · ^V: paste img · d: dismiss · c: copy · a: all · q/Esc: close "
     else:
-        footer = " Enter: done · n: note · r: reply alone · d: dismiss · c: copy · a: all · q: close "
+        footer = " Enter: done · n: note · ^V: img · r: reply alone · d: dismiss · c: copy · a: all · q: close "
 
     try:
         stdscr.addnstr(height - 2, 0, "─" * (width - 1), width - 1, curses.A_DIM)
@@ -209,6 +306,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
     show_all = initial_all or (pane_id is None and conv_id is None)
     selected = 0
     notes: dict[str, str] = {}
+    images: dict[str, list[str]] = {}
     flash = ""
     had_items = False
 
@@ -234,6 +332,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             items,
             selected,
             notes,
+            images,
             show_all=show_all,
             pane_id=pane_id,
             flash=flash,
@@ -266,57 +365,104 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             flash = _copy_to_clipboard(current.detail or current.title)
             continue
 
+        if key == 22:  # Ctrl+V
+            pasted_path, msg = _paste_clipboard_image()
+            if pasted_path is not None:
+                images.setdefault(current.id, []).append(pasted_path)
+            flash = msg
+            continue
+
         if key == ord("d"):
             store.resolve_item(current.id)
             notes.pop(current.id, None)
+            images.pop(current.id, None)
             flash = f"Dismissed [{current.id}]."
             continue
 
         if key == ord("n"):
             label = "Answer" if current.text_answer else "Note"
-            entered = _prompt_line(stdscr, label, notes.get(current.id, ""))
+            item_images = list(images.get(current.id, ()))
+            entered = _prompt_line(stdscr, label, notes.get(current.id, ""), attached_images=item_images)
             if entered is None:
                 continue
             if current.text_answer:
-                if not entered:
-                    flash = "Answer cannot be empty."
+                if not entered and not item_images:
+                    flash = "Answer or image required."
                     continue
-                _, _, mode = store.answer_item(current.id, note=entered, note_alone=True)
+                _, _, mode = store.answer_item(
+                    current.id,
+                    note=entered or None,
+                    note_alone=True,
+                    images=tuple(item_images),
+                )
                 notes.pop(current.id, None)
+                images.pop(current.id, None)
                 flash = f"Sent reply [{current.id}] ({mode})."
             else:
                 if entered:
                     notes[current.id] = entered
-                    flash = f"Saved note for [{current.id}]."
                 else:
                     notes.pop(current.id, None)
+                if item_images:
+                    images[current.id] = item_images
+                else:
+                    images.pop(current.id, None)
+                if entered or item_images:
+                    flash = f"Saved note for [{current.id}]."
             continue
 
         if key == ord("r"):
-            entered = notes.get(current.id) or _prompt_line(stdscr, "Reply")
-            if not entered:
-                continue
-            _, _, mode = store.answer_item(current.id, note=entered, note_alone=True)
+            item_images = list(images.get(current.id, ()))
+            entered = notes.get(current.id)
+            if not entered and not item_images:
+                entered = _prompt_line(stdscr, "Reply", "", attached_images=item_images)
+                if entered is None or (not entered and not item_images):
+                    continue
+            _, _, mode = store.answer_item(
+                current.id,
+                note=entered or None,
+                note_alone=True,
+                images=tuple(item_images),
+            )
             notes.pop(current.id, None)
+            images.pop(current.id, None)
             flash = f"Sent reply [{current.id}] ({mode})."
             continue
 
         if key in (ord("\n"), ord("\r"), curses.KEY_ENTER):
+            item_images = list(images.get(current.id, ()))
             if current.text_answer:
-                entered = _prompt_line(stdscr, "Answer", notes.get(current.id, ""))
-                if not entered:
+                entered = _prompt_line(stdscr, "Answer", notes.get(current.id, ""), attached_images=item_images)
+                if entered is None or (not entered and not item_images):
                     continue
-                _, _, mode = store.answer_item(current.id, note=entered, note_alone=True)
+                _, _, mode = store.answer_item(
+                    current.id,
+                    note=entered or None,
+                    note_alone=True,
+                    images=tuple(item_images),
+                )
                 notes.pop(current.id, None)
+                images.pop(current.id, None)
                 flash = f"Sent reply [{current.id}] ({mode})."
             elif current.options is not None:
                 choice = current.options[0]
-                _, _, mode = store.answer_item(current.id, choice=choice, note=notes.get(current.id))
+                _, _, mode = store.answer_item(
+                    current.id,
+                    choice=choice,
+                    note=notes.get(current.id),
+                    images=tuple(item_images),
+                )
                 notes.pop(current.id, None)
+                images.pop(current.id, None)
                 flash = f'Picked "{choice}" [{current.id}] ({mode}).'
             else:
-                _, _, mode = store.answer_item(current.id, note=notes.get(current.id))
+                _, _, mode = store.answer_item(
+                    current.id,
+                    note=notes.get(current.id),
+                    images=tuple(item_images),
+                )
                 notes.pop(current.id, None)
+                images.pop(current.id, None)
                 flash = f"Marked done [{current.id}] ({mode})."
             continue
 
@@ -324,8 +470,14 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             idx = key - ord("1")
             if idx < len(current.options):
                 choice = current.options[idx]
-                _, _, mode = store.answer_item(current.id, choice=choice, note=notes.get(current.id))
+                _, _, mode = store.answer_item(
+                    current.id,
+                    choice=choice,
+                    note=notes.get(current.id),
+                    images=tuple(images.get(current.id, ())),
+                )
                 notes.pop(current.id, None)
+                images.pop(current.id, None)
                 flash = f'Picked "{choice}" [{current.id}] ({mode}).'
                 continue
 
@@ -343,7 +495,8 @@ def main(argv: list[str] | None = None) -> int:
     ans_p.add_argument("id", help="Item id.")
     ans_p.add_argument("--choice", default=None, help="Selected option.")
     ans_p.add_argument("--note", default=None, help="Optional note or text answer.")
-    ans_p.add_argument("--reply", action="store_true", help="Send note alone without done.")
+    ans_p.add_argument("--image", action="append", default=[], help="Attach an image file path (repeatable).")
+    ans_p.add_argument("--reply", action="store_true", help="Send note or image alone without done.")
 
     res_p = sub.add_parser("resolve", help="Dismiss an open item without prompting.")
     res_p.add_argument("id", help="Item id.")
@@ -376,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
                 choice=args.choice,
                 note=args.note,
                 note_alone=bool(args.reply),
+                images=tuple(args.image),
             )
         except (KeyError, ValueError) as err:
             print(f"error: {err}", file=sys.stderr)

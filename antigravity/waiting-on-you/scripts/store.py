@@ -33,6 +33,7 @@ class WaitingItem:
     pane_id: str | None = None
     conversation_id: str | None = None
     cwd: str | None = None
+    delivery: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         data: dict[str, object] = {
@@ -54,6 +55,8 @@ class WaitingItem:
             data["conversationId"] = self.conversation_id
         if self.cwd is not None:
             data["cwd"] = self.cwd
+        if self.delivery is not None:
+            data["delivery"] = self.delivery
         return data
 
     @classmethod
@@ -78,6 +81,7 @@ class WaitingItem:
             pane_id=clean_text(raw.get("paneId")),
             conversation_id=clean_text(raw.get("conversationId")),
             cwd=clean_text(raw.get("cwd")),
+            delivery=clean_text(raw.get("delivery")),
         )
 
 
@@ -89,6 +93,7 @@ class PendingAnswer:
     pane_id: str | None = None
     conversation_id: str | None = None
     cwd: str | None = None
+    images: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         data: dict[str, object] = {
@@ -102,6 +107,8 @@ class PendingAnswer:
             data["conversationId"] = self.conversation_id
         if self.cwd is not None:
             data["cwd"] = self.cwd
+        if self.images:
+            data["images"] = list(self.images)
         return data
 
     @classmethod
@@ -121,6 +128,7 @@ class PendingAnswer:
             pane_id=clean_text(raw.get("paneId")),
             conversation_id=clean_text(raw.get("conversationId")),
             cwd=clean_text(raw.get("cwd")),
+            images=clean_texts(raw.get("images")) or (),
         )
 
 
@@ -156,6 +164,10 @@ def state_file_path() -> Path:
     xdg_state = clean_text(os.environ.get("XDG_STATE_HOME"))
     base = Path(xdg_state).expanduser() if xdg_state is not None else Path.home() / ".local" / "state"
     return base / "waiting-on-you" / "antigravity.json"
+
+
+def images_dir() -> Path:
+    return state_file_path().parent / "images"
 
 
 def _empty_state() -> StoreState:
@@ -301,6 +313,7 @@ def record_pane_session(
                             pane_id=pane_id,
                             conversation_id=item.conversation_id,
                             cwd=item.cwd,
+                            delivery=item.delivery,
                         )
                     )
                 else:
@@ -321,6 +334,7 @@ def add_item(
     pane_id: str | None = None,
     conversation_id: str | None = None,
     cwd: str | None = None,
+    delivery: str | None = None,
 ) -> WaitingItem:
     cleaned_title = clean_text(title)
     if cleaned_title is None:
@@ -349,6 +363,7 @@ def add_item(
             pane_id=resolved_pane,
             conversation_id=resolved_conv,
             cwd=resolved_cwd,
+            delivery=clean_text(delivery),
         )
         state.items.append(item)
         _save_unlocked(path, state)
@@ -380,6 +395,36 @@ def resolve_item(item_id: str) -> WaitingItem | None:
     return removed
 
 
+def resolve_conversation_items(conversation_id: str) -> int:
+    """Remove all open items and pending answers for a deleted conversation."""
+    cleaned_conv = clean_text(conversation_id)
+    if cleaned_conv is None:
+        return 0
+    affected_panes: dict[str, int] = {}
+    removed_count = 0
+    with _locked_state() as (path, state):
+        kept_items: list[WaitingItem] = []
+        removed_panes: set[str] = set()
+        for item in state.items:
+            if item.conversation_id == cleaned_conv:
+                removed_count += 1
+                if item.pane_id is not None:
+                    removed_panes.add(item.pane_id)
+            else:
+                kept_items.append(item)
+        kept_answers = [ans for ans in state.pending_answers if ans.conversation_id != cleaned_conv]
+        changed = removed_count > 0 or len(kept_answers) != len(state.pending_answers)
+        if changed:
+            state.items = kept_items
+            state.pending_answers = kept_answers
+            _save_unlocked(path, state)
+            for pane in removed_panes:
+                affected_panes[pane] = count_for_pane(state.items, pane)
+    for pane, open_count in affected_panes.items():
+        sync_herdr_pane(pane, open_count)
+    return removed_count
+
+
 def list_items(
     *,
     pane_id: str | None = None,
@@ -404,9 +449,11 @@ def format_answer_message(
     choice: str | None = None,
     note: str | None = None,
     note_alone: bool = False,
+    images: tuple[str, ...] = (),
 ) -> str:
     cleaned_choice = clean_text(choice)
     cleaned_note = clean_text(note)
+    cleaned_images = tuple(p for p in (clean_text(i) for i in images) if p is not None)
     head = f'on the "{TITLE}" pane: {item.title} [{item.id}]'
     lines: list[str] = []
     if cleaned_choice is not None:
@@ -414,14 +461,17 @@ def format_answer_message(
         if cleaned_note is not None:
             lines.append(f"Note: {cleaned_note}")
     elif note_alone or item.text_answer:
-        if cleaned_note is None:
+        if cleaned_note is None and not cleaned_images:
             raise ValueError("a non-empty reply is required")
         lines.append(f"The user replied {head}")
-        lines.append(cleaned_note)
+        if cleaned_note is not None:
+            lines.append(cleaned_note)
     else:
         lines.append(f"The user marked done {head}")
         if cleaned_note is not None:
             lines.append(f"Note: {cleaned_note}")
+    for image_path in cleaned_images:
+        lines.append(f"Image: {image_path}")
     return "\n".join(lines)
 
 
@@ -494,15 +544,17 @@ def answer_item(
     choice: str | None = None,
     note: str | None = None,
     note_alone: bool = False,
+    images: tuple[str, ...] = (),
 ) -> tuple[WaitingItem, str, str]:
     """Answer an item and deliver it immediately if idle, or queue for Stop/PreInvocation hook.
 
     Returns (item, formatted_message, delivery_mode) where delivery_mode is
-    'prompt' (sent via herdr agent prompt) or 'queued' (will be injected by hook).
+    'prompt' (sent via herdr agent prompt) or 'queued' (will be injected by hook or plugin watcher).
     """
     cleaned_id = clean_text(item_id)
     if cleaned_id is None:
         raise ValueError("item id is required")
+    cleaned_images = tuple(p for p in (clean_text(i) for i in images) if p is not None)
 
     now = time.time()
     target: WaitingItem | None = None
@@ -517,7 +569,13 @@ def answer_item(
                 remaining.append(item)
         if target is None:
             raise KeyError(f"no item {cleaned_id} on the pane")
-        message = format_answer_message(target, choice=choice, note=note, note_alone=note_alone)
+        message = format_answer_message(
+            target,
+            choice=choice,
+            note=note,
+            note_alone=note_alone,
+            images=cleaned_images,
+        )
         state.items = remaining
         state.pending_answers.append(
             PendingAnswer(
@@ -527,6 +585,7 @@ def answer_item(
                 pane_id=target.pane_id,
                 conversation_id=target.conversation_id,
                 cwd=target.cwd,
+                images=cleaned_images,
             )
         )
         _save_unlocked(path, state)
@@ -535,8 +594,8 @@ def answer_item(
 
     sync_herdr_pane(target.pane_id, open_count)
 
-    # If the target pane is idle/done in herdr, deliver right away and unqueue.
-    if target.pane_id is not None:
+    # If the target pane uses herdr prompt delivery and is idle/done, deliver right away and unqueue.
+    if target.delivery != "queue" and target.pane_id is not None:
         status = _herdr_pane_status(target.pane_id)
         if status in ("idle", "done") and _send_herdr_prompt(target.pane_id, message):
             with _locked_state() as (path, state):
