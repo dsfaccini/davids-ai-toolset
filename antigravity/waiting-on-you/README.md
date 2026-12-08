@@ -51,7 +51,7 @@ command = "python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py"
 - `d`: dismiss/resolve without prompting
 - `c`: copy detail to clipboard
 - `a`: toggle focused pane vs all panes
-- `q` / `Esc`: close popup
+- `q` / `Esc`: close popup (also closes itself once no items remain in the current view)
 
 ## CLI fallback
 

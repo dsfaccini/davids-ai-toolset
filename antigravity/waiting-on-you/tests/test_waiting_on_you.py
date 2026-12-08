@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import curses
 import json
 import os
 import stat
@@ -10,7 +11,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PLUGIN_DIR / "scripts"
@@ -18,8 +21,43 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import hook  # noqa: E402
 import mcp_server  # noqa: E402
+import popup  # noqa: E402
 import statusline  # noqa: E402
 import store  # noqa: E402
+
+
+class _FakeWindow:
+    def __init__(self, events: list[int | Callable[[], int]]) -> None:
+        self._events = list(events)
+        self.getch_calls = 0
+
+    def timeout(self, _delay: int) -> None:
+        pass
+
+    def erase(self) -> None:
+        pass
+
+    def getmaxyx(self) -> tuple[int, int]:
+        return (24, 80)
+
+    def attron(self, _attr: int) -> None:
+        pass
+
+    def attroff(self, _attr: int) -> None:
+        pass
+
+    def addnstr(self, _y: int, _x: int, _text: str, _n: int, _attr: int = 0) -> None:
+        pass
+
+    def refresh(self) -> None:
+        pass
+
+    def getch(self) -> int:
+        self.getch_calls += 1
+        if not self._events:
+            raise AssertionError("TUI requested input after it should have exited")
+        event = self._events.pop(0)
+        return event() if callable(event) else event
 
 
 class WaitingOnYouTest(unittest.TestCase):
@@ -305,6 +343,54 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertEqual(store.current_herdr_pane(), ("w1:p2", "conv-from-herdr"))
         logged = log_file.read_text(encoding="utf-8").splitlines()
         self.assertEqual(logged, ["agent get w1:p2"])
+
+    def _run_fake_tui(self, events: list[int | Callable[[], int]], *, initial_all: bool = False) -> _FakeWindow:
+        win = _FakeWindow(events)
+        with (
+            mock.patch.object(curses, "curs_set"),
+            mock.patch.object(curses, "use_default_colors"),
+            mock.patch.object(curses, "has_colors", return_value=False),
+            mock.patch.object(curses, "color_pair", return_value=0),
+        ):
+            popup._run_tui(win, initial_all=initial_all)  # type: ignore[arg-type]
+        return win
+
+    def test_tui_closes_when_last_item_answered(self) -> None:
+        item = store.add_item(title="Approve deploy", conversation_id="conv-tui")
+        other = store.add_item(title="Other pane task", pane_id="w1:p2", conversation_id="conv-other")
+        win = self._run_fake_tui([ord("\n")])
+        self.assertEqual(win.getch_calls, 1)
+        self.assertEqual(store.list_items(pane_id="w1:p1", conversation_id="conv-tui"), [])
+        self.assertEqual([i.id for i in store.list_items(all_panes=True)], [other.id])
+        pending = store.drain_pending_answers(conversation_id="conv-tui")
+        self.assertEqual(len(pending), 1)
+        self.assertIn(item.id, pending[0].text)
+
+    def test_tui_closes_after_dismiss_and_external_resolve(self) -> None:
+        item1 = store.add_item(title="First item", conversation_id="conv-tui")
+        item2 = store.add_item(title="Second item", conversation_id="conv-tui")
+
+        def resolve_second() -> int:
+            store.resolve_item(item2.id)
+            return -1
+
+        win = self._run_fake_tui([ord("d"), resolve_second])
+        self.assertEqual(win.getch_calls, 2)
+        self.assertEqual(store.list_items(all_panes=True), [])
+        self.assertIsNone(store.resolve_item(item1.id))
+
+    def test_tui_stays_open_when_started_empty_and_on_scope_toggle(self) -> None:
+        # Item lives in a different pane; current pane w1:p1 starts empty.
+        store.add_item(title="Other pane item", pane_id="w1:p2", conversation_id="conv-other")
+
+        # Toggling to all panes and back to empty current pane does not auto-close.
+        win = self._run_fake_tui([ord("a"), ord("a"), ord("q")])
+        self.assertEqual(win.getch_calls, 3)
+
+        # Answering the last item after switching to all panes closes the TUI.
+        win2 = self._run_fake_tui([ord("a"), ord("\n")])
+        self.assertEqual(win2.getch_calls, 2)
+        self.assertEqual(store.list_items(all_panes=True), [])
 
 
 if __name__ == "__main__":

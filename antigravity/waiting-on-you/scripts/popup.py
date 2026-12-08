@@ -210,6 +210,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
     selected = 0
     notes: dict[str, str] = {}
     flash = ""
+    had_items = False
 
     while True:
         items = store.list_items(
@@ -217,6 +218,10 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             conversation_id=conv_id,
             all_panes=show_all,
         )
+        if items:
+            had_items = True
+        elif had_items:
+            return
         if not show_all and not items:
             all_items = store.list_items(all_panes=True)
             if all_items and not flash:
@@ -244,6 +249,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         if key == ord("a"):
             show_all = not show_all
             selected = 0
+            had_items = False
             continue
         if not items:
             continue
