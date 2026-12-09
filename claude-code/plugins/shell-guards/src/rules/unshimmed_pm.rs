@@ -181,18 +181,27 @@ pub fn check(call: &ToolCall, ctx: &CheckContext) -> Option<String> {
                         after = after[tok.len()..].trim_start();
                         break;
                     }
-                    if tok == "-a" {
-                        after = after[tok.len()..].trim_start();
-                        if let Some(arg) = after.split_whitespace().next() {
-                            after = after[arg.len()..].trim_start();
+                    if tok.starts_with('-') && !tok.starts_with("--") && tok != "-" {
+                        let bytes = tok.as_bytes();
+                        let mut consume_next = false;
+                        for pos in 1..bytes.len() {
+                            match bytes[pos] {
+                                b'c' => path_override = true,
+                                b'a' => {
+                                    if pos + 1 == bytes.len() {
+                                        consume_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
                         }
-                        continue;
-                    }
-                    if tok.starts_with('-') && !tok.starts_with("--") {
-                        if tok.contains('c') {
-                            path_override = true;
-                        }
                         after = after[tok.len()..].trim_start();
+                        if consume_next {
+                            if let Some(arg) = after.split_whitespace().next() {
+                                after = after[arg.len()..].trim_start();
+                            }
+                        }
                         continue;
                     }
                     break;
