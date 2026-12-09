@@ -4,7 +4,8 @@ use regex::Regex;
 use std::sync::OnceLock;
 
 const PM_NAMES: &[&str] = &[
-    "npm", "pnpm", "bun", "yarn", "yarnpkg", "corepack", "pip", "pip3", "npx", "bunx", "pnpx",
+    "npm", "pnpm", "bun", "yarn", "yarnpkg", "corepack", "pip", "pip3", "uv", "npx", "bunx",
+    "pnpx", "uvx",
 ];
 
 pub fn check(call: &ToolCall, ctx: &CheckContext) -> Option<String> {
@@ -111,48 +112,6 @@ pub fn check(call: &ToolCall, ctx: &CheckContext) -> Option<String> {
             } else if matches!(first_base, "exec" | "nohup") {
                 rest = rest[first.len()..].trim_start();
                 progressed = true;
-            } else if first_base == "uv" {
-                let after_uv = rest[first.len()..].trim_start();
-                if let Some(sub) = after_uv.split_whitespace().next() {
-                    if sub == "run" {
-                        let mut after = after_uv[sub.len()..].trim_start();
-                        while let Some(tok) = after.split_whitespace().next() {
-                            if tok == "--" {
-                                after = after[tok.len()..].trim_start();
-                                break;
-                            }
-                            if !tok.starts_with('-') {
-                                break;
-                            }
-                            after = after[tok.len()..].trim_start();
-                            if !tok.contains('=')
-                                && matches!(
-                                    tok,
-                                    "--directory"
-                                        | "--project"
-                                        | "--python"
-                                        | "-p"
-                                        | "--with"
-                                        | "--with-requirements"
-                                        | "--env-file"
-                                        | "--extra"
-                                        | "--group"
-                                        | "--package"
-                                )
-                            {
-                                if let Some(arg) = after.split_whitespace().next() {
-                                    after = after[arg.len()..].trim_start();
-                                }
-                            }
-                        }
-                        if let Some(next_word) = after.split_whitespace().next() {
-                            if is_python_name(basename(next_word)) {
-                                rest = after;
-                                progressed = true;
-                            }
-                        }
-                    }
-                }
             }
             if !progressed {
                 break;
@@ -172,15 +131,32 @@ pub fn check(call: &ToolCall, ctx: &CheckContext) -> Option<String> {
             }
             continue;
         }
-        if !PM_NAMES.contains(&base) {
-            continue;
-        }
-        if base == "npx" && ctx.deny_npx {
-            return Some("Use bunx instead of npx.".to_string());
-        }
-        let is_runner = matches!(base, "npx" | "bunx" | "pnpx");
-        if !is_runner && !verb_re.is_match(rest) {
-            continue;
+        if base == "uv" {
+            if let Some(py_rest) = uv_run_python_slice(rest) {
+                if let Some(py_word) = py_rest.split_whitespace().next() {
+                    if let Some(pip_args) = python_module_pip_args(py_rest) {
+                        if is_pip_resolving_subcommand(&pip_args) && !is_venv_path(py_word) {
+                            return Some(format!(
+                                "Package install via '{py_word} -m pip' blocked: invoking pip as a Python module bypasses Socket Firewall shims. Call 'pip' or 'pip3' by bare name (or 'uv pip install') instead."
+                            ));
+                        }
+                    }
+                }
+            }
+            if !is_uv_resolving_command(rest) {
+                continue;
+            }
+        } else {
+            if !PM_NAMES.contains(&base) {
+                continue;
+            }
+            if base == "npx" && ctx.deny_npx {
+                return Some("Use bunx instead of npx.".to_string());
+            }
+            let is_runner = matches!(base, "npx" | "bunx" | "pnpx" | "uvx");
+            if !is_runner && !verb_re.is_match(rest) {
+                continue;
+            }
         }
         if path_override {
             return Some(format!(
@@ -217,6 +193,179 @@ fn is_venv_path(word: &str) -> bool {
         || word.starts_with("venv/bin/")
         || word.contains("/.venv/bin/")
         || word.contains("/venv/bin/")
+}
+
+fn is_uv_top_value_opt(tok: &str) -> bool {
+    matches!(
+        tok,
+        "--cache-dir"
+            | "--python-preference"
+            | "--directory"
+            | "--project"
+            | "--config-file"
+            | "--color"
+            | "--preview-features"
+            | "--index"
+            | "--default-index"
+            | "--index-url"
+            | "--extra-index-url"
+            | "--find-links"
+            | "--exclude-newer"
+            | "--allow-insecure-host"
+            | "--python"
+            | "-p"
+    )
+}
+
+fn is_uv_run_value_opt(tok: &str) -> bool {
+    is_uv_top_value_opt(tok)
+        || matches!(
+            tok,
+            "--extra"
+                | "--no-extra"
+                | "--group"
+                | "--no-group"
+                | "--only-group"
+                | "--no-editable-package"
+                | "--env-file"
+                | "--package"
+                | "--index-strategy"
+                | "--keyring-provider"
+                | "--resolution"
+                | "--prerelease"
+                | "--python-platform"
+                | "--refresh-package"
+                | "--upgrade-package"
+                | "-P"
+                | "--reinstall-package"
+                | "--no-build-isolation-package"
+                | "--no-binary-package"
+                | "--only-binary-package"
+                | "-w"
+                | "--with"
+                | "--with-requirements"
+                | "--with-editable"
+        )
+}
+
+fn is_uv_resolving_command(rest: &str) -> bool {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i];
+        if !w.starts_with('-') {
+            break;
+        }
+        if !w.contains('=') && is_uv_top_value_opt(w) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let Some(&sub) = words.get(i) else {
+        return false;
+    };
+    i += 1;
+    match sub {
+        "add" | "sync" | "lock" => true,
+        "pip" => {
+            while i < words.len() {
+                let w = words[i];
+                if !w.starts_with('-') {
+                    return matches!(w, "install" | "sync" | "compile");
+                }
+                if !w.contains('=') && (w == "--cert" || is_uv_top_value_opt(w)) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            false
+        }
+        "tool" => {
+            while i < words.len() {
+                let w = words[i];
+                if !w.starts_with('-') {
+                    return matches!(w, "install" | "run" | "upgrade");
+                }
+                if !w.contains('=') && is_uv_top_value_opt(w) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            false
+        }
+        "run" => {
+            while i < words.len() {
+                let w = words[i];
+                if w == "--" || !w.starts_with('-') {
+                    return false;
+                }
+                if matches!(
+                    w,
+                    "-w" | "--with" | "--with-requirements" | "--with-editable"
+                ) || w.starts_with("--with=")
+                    || w.starts_with("--with-requirements=")
+                    || w.starts_with("--with-editable=")
+                {
+                    return true;
+                }
+                if !w.contains('=') && is_uv_run_value_opt(w) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn uv_run_python_slice(rest: &str) -> Option<&str> {
+    let first = rest.split_whitespace().next()?;
+    if basename(first) != "uv" {
+        return None;
+    }
+    let mut after = rest[first.len()..].trim_start();
+    while let Some(tok) = after.split_whitespace().next() {
+        if !tok.starts_with('-') {
+            break;
+        }
+        after = after[tok.len()..].trim_start();
+        if !tok.contains('=') && is_uv_top_value_opt(tok) {
+            if let Some(arg) = after.split_whitespace().next() {
+                after = after[arg.len()..].trim_start();
+            }
+        }
+    }
+    let sub = after.split_whitespace().next()?;
+    if sub != "run" {
+        return None;
+    }
+    after = after[sub.len()..].trim_start();
+    while let Some(tok) = after.split_whitespace().next() {
+        if tok == "--" {
+            after = after[tok.len()..].trim_start();
+            break;
+        }
+        if !tok.starts_with('-') {
+            break;
+        }
+        after = after[tok.len()..].trim_start();
+        if !tok.contains('=') && is_uv_run_value_opt(tok) {
+            if let Some(arg) = after.split_whitespace().next() {
+                after = after[arg.len()..].trim_start();
+            }
+        }
+    }
+    let next_word = after.split_whitespace().next()?;
+    if is_python_name(basename(next_word)) {
+        Some(after)
+    } else {
+        None
+    }
 }
 
 fn python_module_pip_args(rest: &str) -> Option<Vec<&str>> {

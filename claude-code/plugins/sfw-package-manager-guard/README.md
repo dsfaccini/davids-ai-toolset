@@ -6,8 +6,8 @@ Use this plugin when you want only the package-manager shim guard without the re
 
 ## What it blocks
 
-- **Path-invoked package managers**: `/opt/homebrew/bin/npm install ...`, `/usr/local/bin/pip3 install ...`, etc. (allows shims under `$SFW_SHIMS_DIR`, `.venv/bin/`, and `node_modules/.bin/`)
-- **`PATH=` overrides and wrappers**: `PATH=/usr/bin npm install ...`, `env PATH=... pip install ...`, `command -p npm install ...`
+- **Path-invoked package managers**: `/opt/homebrew/bin/npm install ...`, `/usr/local/bin/pip3 install ...`, `/usr/local/bin/uv add ...`, `/usr/local/bin/uvx ...`, etc. (allows shims under `$SFW_SHIMS_DIR`, `.venv/bin/`, `node_modules/.bin/`, and non-resolving commands like `/usr/local/bin/uv run pytest`)
+- **`PATH=` overrides and wrappers**: `PATH=/usr/bin npm install ...`, `env PATH=... uv pip install ...`, `command -p npm install ...`
 - **`python` / `python3` `-m pip` installs**: `python -m pip install ...`, `python3 -m pip download ...`, `python3 -m pip wheel ...` (including versioned interpreters like `python3.12`, clustered flags like `-um pip` or `-umpip`, pip global options before the subcommand, and `uv run python -m pip install ...`). Read-only or non-resolving commands (`python3 -m pip list`, `--version`, `show`, `uninstall`) and `.venv/bin/python` are allowed.
 - **Optional `npx` block**: set `SFW_GUARD_DENY_NPX=1` to steer `npx` to `bunx`.
 
