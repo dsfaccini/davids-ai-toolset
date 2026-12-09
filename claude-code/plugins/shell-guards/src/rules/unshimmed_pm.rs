@@ -60,18 +60,83 @@ pub fn check(call: &ToolCall, ctx: &CheckContext) -> Option<String> {
                         after = after[tok.len()..].trim_start();
                         break;
                     }
-                    if tok == "-u" || tok == "-C" || tok == "-S" {
+                    if tok == "-" || tok == "--ignore-environment" {
+                        path_override = true;
+                        after = after[tok.len()..].trim_start();
+                        continue;
+                    }
+                    if let Some(var) = tok.strip_prefix("--unset=") {
+                        if var == "PATH" {
+                            path_override = true;
+                        }
+                        after = after[tok.len()..].trim_start();
+                        continue;
+                    }
+                    if tok == "--unset" {
+                        after = after[tok.len()..].trim_start();
+                        if let Some(arg) = after.split_whitespace().next() {
+                            if arg == "PATH" {
+                                path_override = true;
+                            }
+                            after = after[arg.len()..].trim_start();
+                        }
+                        continue;
+                    }
+                    if tok == "--chdir" || tok == "--split-string" {
                         after = after[tok.len()..].trim_start();
                         if let Some(arg) = after.split_whitespace().next() {
                             after = after[arg.len()..].trim_start();
                         }
                         continue;
                     }
+                    if tok.starts_with("--") {
+                        after = after[tok.len()..].trim_start();
+                        continue;
+                    }
                     if tok.starts_with('-') {
-                        if tok.contains('i') {
-                            path_override = true;
+                        let bytes = tok.as_bytes();
+                        let mut consume_next = false;
+                        let mut check_unset_next = false;
+                        for pos in 1..bytes.len() {
+                            match bytes[pos] {
+                                b'i' => path_override = true,
+                                b'P' => {
+                                    path_override = true;
+                                    if pos + 1 == bytes.len() {
+                                        consume_next = true;
+                                    }
+                                    break;
+                                }
+                                b'u' => {
+                                    let tail = &tok[pos + 1..];
+                                    if !tail.is_empty() {
+                                        if tail == "PATH" {
+                                            path_override = true;
+                                        }
+                                    } else {
+                                        consume_next = true;
+                                        check_unset_next = true;
+                                    }
+                                    break;
+                                }
+                                b'C' | b'S' => {
+                                    if pos + 1 == bytes.len() {
+                                        consume_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
                         }
                         after = after[tok.len()..].trim_start();
+                        if consume_next {
+                            if let Some(arg) = after.split_whitespace().next() {
+                                if check_unset_next && arg == "PATH" {
+                                    path_override = true;
+                                }
+                                after = after[arg.len()..].trim_start();
+                            }
+                        }
                         continue;
                     }
                     if assign_re.is_match(after) {
@@ -95,10 +160,10 @@ pub fn check(call: &ToolCall, ctx: &CheckContext) -> Option<String> {
                         break;
                     }
                     if tok.starts_with('-') {
-                        if tok.contains('p') {
+                        if !tok.starts_with("--") && tok.contains('p') {
                             path_override = true;
                         }
-                        if tok.contains('v') || tok.contains('V') {
+                        if !tok.starts_with("--") && (tok.contains('v') || tok.contains('V')) {
                             after = "";
                             break;
                         }
@@ -109,7 +174,32 @@ pub fn check(call: &ToolCall, ctx: &CheckContext) -> Option<String> {
                 }
                 rest = after;
                 progressed = true;
-            } else if matches!(first_base, "exec" | "nohup") {
+            } else if first_base == "exec" {
+                let mut after = rest[first.len()..].trim_start();
+                while let Some(tok) = after.split_whitespace().next() {
+                    if tok == "--" {
+                        after = after[tok.len()..].trim_start();
+                        break;
+                    }
+                    if tok == "-a" {
+                        after = after[tok.len()..].trim_start();
+                        if let Some(arg) = after.split_whitespace().next() {
+                            after = after[arg.len()..].trim_start();
+                        }
+                        continue;
+                    }
+                    if tok.starts_with('-') && !tok.starts_with("--") {
+                        if tok.contains('c') {
+                            path_override = true;
+                        }
+                        after = after[tok.len()..].trim_start();
+                        continue;
+                    }
+                    break;
+                }
+                rest = after;
+                progressed = true;
+            } else if first_base == "nohup" {
                 rest = rest[first.len()..].trim_start();
                 progressed = true;
             }
@@ -132,16 +222,8 @@ pub fn check(call: &ToolCall, ctx: &CheckContext) -> Option<String> {
             continue;
         }
         if base == "uv" {
-            if let Some(py_rest) = uv_run_python_slice(rest) {
-                if let Some(py_word) = py_rest.split_whitespace().next() {
-                    if let Some(pip_args) = python_module_pip_args(py_rest) {
-                        if is_pip_resolving_subcommand(&pip_args) && !is_venv_path(py_word) {
-                            return Some(format!(
-                                "Package install via '{py_word} -m pip' blocked: invoking pip as a Python module bypasses Socket Firewall shims. Call 'pip' or 'pip3' by bare name (or 'uv pip install') instead."
-                            ));
-                        }
-                    }
-                }
+            if let Some(pip_reason) = check_uv_run_pip_module(rest) {
+                return Some(pip_reason);
             }
             if !is_uv_resolving_command(rest) {
                 continue;
@@ -208,12 +290,24 @@ fn is_uv_top_value_opt(tok: &str) -> bool {
             | "--index"
             | "--default-index"
             | "--index-url"
+            | "-i"
             | "--extra-index-url"
             | "--find-links"
+            | "-f"
             | "--exclude-newer"
+            | "--exclude-newer-package"
             | "--allow-insecure-host"
             | "--python"
             | "-p"
+            | "--config-setting"
+            | "-C"
+            | "--config-settings-package"
+            | "--fork-strategy"
+            | "--link-mode"
+            | "--no-build-package"
+            | "--no-sources-package"
+            | "--prerelease-package"
+            | "--upgrade-group"
     )
 }
 
@@ -246,6 +340,36 @@ fn is_uv_run_value_opt(tok: &str) -> bool {
                 | "--with-requirements"
                 | "--with-editable"
         )
+}
+
+fn scan_uv_run_short_flags(w: &str) -> (bool, bool, bool) {
+    if !w.starts_with('-') || w.starts_with("--") || w == "-" {
+        return (false, false, false);
+    }
+    let bytes = w.as_bytes();
+    let mut has_with = false;
+    let mut has_module = false;
+    let mut consumes_next = false;
+    for pos in 1..bytes.len() {
+        match bytes[pos] {
+            b'w' => {
+                has_with = true;
+                if pos + 1 == bytes.len() {
+                    consumes_next = true;
+                }
+                break;
+            }
+            b'm' => has_module = true,
+            b'i' | b'f' | b'P' | b'C' | b'p' => {
+                if pos + 1 == bytes.len() {
+                    consumes_next = true;
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    (has_with, has_module, consumes_next)
 }
 
 fn is_uv_resolving_command(rest: &str) -> bool {
@@ -297,24 +421,50 @@ fn is_uv_resolving_command(rest: &str) -> bool {
             false
         }
         "run" => {
+            let mut saw_module = false;
             while i < words.len() {
                 let w = words[i];
-                if w == "--" || !w.starts_with('-') {
-                    return false;
+                if w == "--" {
+                    i += 1;
+                    break;
                 }
-                if matches!(
-                    w,
-                    "-w" | "--with" | "--with-requirements" | "--with-editable"
-                ) || w.starts_with("--with=")
+                if !w.starts_with('-') {
+                    break;
+                }
+                if matches!(w, "--with" | "--with-requirements" | "--with-editable")
+                    || w.starts_with("--with=")
                     || w.starts_with("--with-requirements=")
                     || w.starts_with("--with-editable=")
                 {
                     return true;
                 }
+                if w == "--module" {
+                    saw_module = true;
+                    i += 1;
+                    continue;
+                }
+                if !w.starts_with("--") {
+                    let (has_with, has_module, consumes_next) = scan_uv_run_short_flags(w);
+                    if has_with {
+                        return true;
+                    }
+                    if has_module {
+                        saw_module = true;
+                    }
+                    i += if consumes_next { 2 } else { 1 };
+                    continue;
+                }
                 if !w.contains('=') && is_uv_run_value_opt(w) {
                     i += 2;
                 } else {
                     i += 1;
+                }
+            }
+            if saw_module {
+                if let Some(&target) = words.get(i) {
+                    if target == "pip" || target.starts_with("pip.") {
+                        return is_pip_resolving_subcommand(&words[i + 1..]);
+                    }
                 }
             }
             false
@@ -323,7 +473,7 @@ fn is_uv_resolving_command(rest: &str) -> bool {
     }
 }
 
-fn uv_run_python_slice(rest: &str) -> Option<&str> {
+fn check_uv_run_pip_module(rest: &str) -> Option<String> {
     let first = rest.split_whitespace().next()?;
     if basename(first) != "uv" {
         return None;
@@ -345,6 +495,7 @@ fn uv_run_python_slice(rest: &str) -> Option<&str> {
         return None;
     }
     after = after[sub.len()..].trim_start();
+    let mut saw_module = false;
     while let Some(tok) = after.split_whitespace().next() {
         if tok == "--" {
             after = after[tok.len()..].trim_start();
@@ -353,19 +504,46 @@ fn uv_run_python_slice(rest: &str) -> Option<&str> {
         if !tok.starts_with('-') {
             break;
         }
+        let mut consumes_next = false;
+        if tok == "--module" {
+            saw_module = true;
+        } else if !tok.starts_with("--") {
+            let (_, has_module, c_next) = scan_uv_run_short_flags(tok);
+            if has_module {
+                saw_module = true;
+            }
+            consumes_next = c_next;
+        } else if !tok.contains('=') && is_uv_run_value_opt(tok) {
+            consumes_next = true;
+        }
         after = after[tok.len()..].trim_start();
-        if !tok.contains('=') && is_uv_run_value_opt(tok) {
+        if consumes_next {
             if let Some(arg) = after.split_whitespace().next() {
                 after = after[arg.len()..].trim_start();
             }
         }
     }
     let next_word = after.split_whitespace().next()?;
-    if is_python_name(basename(next_word)) {
-        Some(after)
-    } else {
-        None
+    if saw_module && (next_word == "pip" || next_word.starts_with("pip.")) {
+        let pip_args: Vec<&str> = after[next_word.len()..].split_whitespace().collect();
+        if is_pip_resolving_subcommand(&pip_args) {
+            return Some(
+                "Package install via 'uv run -m pip' blocked: invoking pip as a Python module bypasses Socket Firewall shims. Call 'pip' or 'pip3' by bare name (or 'uv pip install') instead."
+                    .to_string(),
+            );
+        }
+        return None;
     }
+    if is_python_name(basename(next_word)) {
+        if let Some(pip_args) = python_module_pip_args(after) {
+            if is_pip_resolving_subcommand(&pip_args) && !is_venv_path(next_word) {
+                return Some(format!(
+                    "Package install via '{next_word} -m pip' blocked: invoking pip as a Python module bypasses Socket Firewall shims. Call 'pip' or 'pip3' by bare name (or 'uv pip install') instead."
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn python_module_pip_args(rest: &str) -> Option<Vec<&str>> {
