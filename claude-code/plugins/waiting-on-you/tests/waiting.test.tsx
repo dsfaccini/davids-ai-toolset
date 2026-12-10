@@ -5,7 +5,7 @@ import type { TestBody } from 'claude-code/testing'
 type TestEngine = Parameters<TestBody>[0]
 type Hooks = Parameters<TestBody>[1]
 
-const mountPane = ($: TestEngine) =>
+const mountPane = ($: TestEngine, isPromptCovered?: true) =>
   $.ui.mount({
     plugin: 'waiting-on-you',
     surface: 'terminal',
@@ -14,6 +14,7 @@ const mountPane = ($: TestEngine) =>
     props: {
       title: 'Waiting on you',
       isFocused: false,
+      ...(isPromptCovered && { isPromptCovered }),
       bodyColumns: 40,
       placement: 'dock',
       scroll: { offset: 0, bodyRows: 20 },
@@ -165,6 +166,46 @@ test('a text answer has no done button and needs text', async ($, on) => {
 
   expect(submitted).toEqual(['The user replied on the "Waiting on you" pane: Name the bucket [text01]\nlogs-eu'])
   await pane.unmount()
+})
+
+test('under a dialog the note field takes the keys itself, a digit included', async ($, on) => {
+  const { submitted } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_dlg001', title: 'Merge the PR' })
+
+  const pane = await mountPane($, true)
+  expect(await pane.find({ type: 'Input' })).toBeUndefined()
+  for (const key of ['return', '2', 'space', 'left', 'lateer', 'backspace', 'backspace', 'r', '\u001b[2~']) {
+    await pane.key({ key, in: 'note-dlg001' })
+  }
+  await pane.key({ key: 'u', ctrl: true, in: 'note-dlg001' })
+  expect(submitted).toEqual([])
+  await pane.key({ key: 'return', in: 'note-dlg001' })
+
+  expect(submitted).toEqual(['The user replied on the "Waiting on you" pane: Merge the PR [dlg001]\n2 later'])
+  await pane.unmount()
+})
+
+test('a half-typed note carries over when a dialog opens and closes', async ($, on) => {
+  const { submitted } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_half01', title: 'Merge the PR' })
+
+  const before = await mountPane($)
+  await before.input({ key: 'note-half01', text: 'after', kind: 'change' })
+  await before.unmount()
+  const during = await mountPane($, true)
+  await during.key({ key: 'space', in: 'note-half01' })
+  await during.key({ key: 'CI', in: 'note-half01' })
+  await during.unmount()
+  const after = await mountPane($)
+  expect((await after.find({ type: 'Input', key: 'note-half01' }))?.props.value).toBe('after CI')
+  await after.press({ key: 'half01' })
+
+  expect(submitted).toEqual([
+    'The user marked done on the "Waiting on you" pane: Merge the PR [half01]\nNote: after CI',
+  ])
+  await after.unmount()
 })
 
 test('resolve takes an item off without a prompt', async ($, on) => {

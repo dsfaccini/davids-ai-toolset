@@ -8,11 +8,16 @@ const TITLE = 'Waiting on you'
 const items = atom({ plugin: 'waiting-on-you', key: 'items' }, [], {
   shape: 'items-2',
 })
-// What the user has typed in each item's note field, by item id. The pane never
-// reads it while drawing, so typing does not redraw the pane.
-const notes = atom({ plugin: 'waiting-on-you', key: 'notes' }, {}, {
-  shape: 'notes-1',
-})
+// What the user has typed in each item's note field, by item id. It is not in
+// $.state, where reading it while drawing would redraw the pane on each key.
+const drafts = new Map<string, string>()
+
+const noteKey = (item: WaitingItem) => `note-${item.id}`
+
+const noteLabels = (item: WaitingItem) =>
+  item.textAnswer === true
+    ? { placeholder: 'your answer', submitLabel: 'send' }
+    : { placeholder: 'note, optional', submitLabel: 'send note alone' }
 
 // One-time migration and expiry cleanup for items stored under the session id.
 const SAVED_FOR_MS = 30 * 24 * 60 * 60 * 1000
@@ -119,6 +124,27 @@ const fromMessages = (messages: readonly SessionMessage[]): WaitingItem[] => {
   }
 
   return [...open.values()]
+}
+
+const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, typed?: string) => {
+  const note = text(typed ?? drafts.get(item.id))
+  if (choice === undefined && note === undefined && (typed !== undefined || item.textAnswer === true)) {
+    return
+  }
+  const left = await read($, items)
+  await update($, items, all => all.filter(one => one.id !== item.id), { lasts: 'transcript' })
+  drafts.delete(item.id)
+  if (left.length === 1) {
+    await $.ui.close({ id: PANE })
+  }
+  const head = `on the "${TITLE}" pane: ${item.title} [${item.id}]`
+  const lines =
+    choice === undefined
+      ? typed !== undefined || item.textAnswer === true
+        ? [`The user replied ${head}`, note]
+        : [`The user marked done ${head}`, note && `Note: ${note}`]
+      : [`The user picked "${choice}" ${head}`, note && `Note: ${note}`]
+  await $.prompt.submit({ text: lines.filter(line => line).join('\n') })
 }
 
 export const register: Register = on => {
@@ -269,35 +295,21 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Input, Markdown, Text } = $.ui.resolve(e)
     const list = await read($, items)
-
-    const finish = async (item: WaitingItem, choice?: string, typed?: string) => {
-      const kept = await read($, notes)
-      const note = text(typed ?? kept[item.id])
-      if (choice === undefined && note === undefined && (typed !== undefined || item.textAnswer === true)) {
-        return
-      }
-      const left = await read($, items)
-      await update($, items, all => all.filter(one => one.id !== item.id), { lasts: 'transcript' })
-      await update($, notes, all => Object.fromEntries(Object.entries(all).filter(([id]) => id !== item.id)))
-      if (left.length === 1) {
-        await $.ui.close({ id: PANE })
-      }
-      const head = `on the "${TITLE}" pane: ${item.title} [${item.id}]`
-      const lines =
-        choice === undefined
-          ? typed !== undefined || item.textAnswer === true
-            ? [`The user replied ${head}`, note]
-            : [`The user marked done ${head}`, note && `Note: ${note}`]
-          : [`The user picked "${choice}" ${head}`, note && `Note: ${note}`]
-      await $.prompt.submit({ text: lines.filter(line => line).join('\n') })
-    }
+    // A dialog holds the keyboard, so an Input gets no keys: what the user types
+    // there goes to the dialog, where a digit picks an option.
+    const Client =
+      e.surface === 'terminal' && e.props.isPromptCovered === true ? $.ui.resolve(e).Client : undefined
 
     return (
       <Box flexDirection="column">
         {list.length === 0 ? (
           <Text dimColor>Nothing waiting on you.</Text>
         ) : (
-          <Text dimColor>Click a button. Keyboard: ctrl+x tab, then Tab / Shift+Tab, Enter.</Text>
+          <Text dimColor>
+            {Client === undefined
+              ? 'Click a button. Keyboard: ctrl+x tab, then Tab / Shift+Tab, Enter.'
+              : 'Click a button or a field. Pasted text goes to the dialog.'}
+          </Text>
         )}
         {list.map(item => (
           <Box flexDirection="column" marginTop={1}>
@@ -310,20 +322,44 @@ export const register: Register = on => {
                   key={option === undefined ? item.id : `${item.id}-${i}`}
                   label={option ?? 'done'}
                   variant={option === undefined ? 'primary' : undefined}
-                  onPress={() => finish(item, option)}
+                  onPress={() => finish($, item, option)}
                 />
               ))}
             </Box>
-            <Input
-              key={`note-${item.id}`}
-              placeholder={item.textAnswer === true ? 'your answer' : 'note, optional'}
-              submitLabel={item.textAnswer === true ? 'send' : 'send note alone'}
-              onInput={value => update($, notes, all => ({ ...all, [item.id]: value }))}
-              onSubmit={value => finish(item, undefined, value)}
-            />
+            {Client === undefined ? (
+              <Input
+                key={noteKey(item)}
+                value={drafts.get(item.id)}
+                {...noteLabels(item)}
+                onInput={value => {
+                  drafts.set(item.id, value)
+                }}
+                onSubmit={value => finish($, item, undefined, value)}
+              />
+            ) : (
+              <Client
+                key={noteKey(item)}
+                module="./note-field.tsx"
+                width="100%"
+                props={{ text: drafts.get(item.id) ?? '', ...noteLabels(item) }}
+              />
+            )}
           </Box>
         ))}
       </Box>
     )
+  })
+
+  // What a note-field.tsx posts: its text on each key, with isSubmitted on Enter.
+  on('ui.message', async ($, e, next) => {
+    const item = (await read($, items)).find(one => noteKey(one) === e.element)
+    if (item !== undefined && isRecord(e.data) && typeof e.data.text === 'string') {
+      drafts.set(item.id, e.data.text)
+      if (e.data.isSubmitted === true) {
+        await finish($, item, undefined, e.data.text)
+      }
+    }
+
+    return next(e)
   })
 }
