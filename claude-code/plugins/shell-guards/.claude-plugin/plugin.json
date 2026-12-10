@@ -1,6 +1,6 @@
 {
   "name": "shell-guards",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Compiled PreToolUse guards for coding agents: blocks force pushes, busy-wait loops, broad pkill, recursive deletes outside approved roots, secret reads, git --no-verify, Co-Authored-By trailers, headless claude -p, manual uv.lock/drizzle meta edits, heavy pydantic-ai test/typecheck commands, and (opt-in) unshimmed package-manager installs.",
   "author": {
     "name": "David Faccini",

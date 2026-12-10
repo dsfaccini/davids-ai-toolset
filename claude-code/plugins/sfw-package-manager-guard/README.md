@@ -11,6 +11,8 @@ Use this plugin when you want only the package-manager shim guard without the re
 - **`python` / `python3` `-m pip` installs**: `python -m pip install ...`, `python3 -m pip download ...`, `python3 -m pip wheel ...` (including versioned interpreters like `python3.12`, clustered flags like `-um pip` or `-umpip`, pip global options before the subcommand, and `uv run python -m pip install ...`). Read-only or non-resolving commands (`python3 -m pip list`, `--version`, `show`, `uninstall`) and `.venv/bin/python` are allowed.
 - **Optional `npx` block**: set `SFW_GUARD_DENY_NPX=1` to steer `npx` to `bunx`.
 
+A quoted command word counts the same as an unquoted one (`"$HOME/.local/bin/uv" add ...`, `"python3" -m pip install ...`), including inside `bash -c` programs and across backslash line continuations.
+
 ## Configure
 
 ```sh

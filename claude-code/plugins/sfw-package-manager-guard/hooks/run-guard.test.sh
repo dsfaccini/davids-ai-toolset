@@ -63,6 +63,8 @@ check true '/usr/local/bin/uv run -whttpx python -c "pass"'
 check true 'env -P /usr/local/bin uv add httpx'
 check true 'env -u PATH uv add httpx'
 check true 'exec -c uv add httpx'
+check true '"/usr/local/bin/uv" add httpx'
+check true '"python3" -m pip install requests'
 
 # Allowed cases
 check false 'npm install lodash'

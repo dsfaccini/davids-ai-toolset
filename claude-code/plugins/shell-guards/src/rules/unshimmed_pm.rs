@@ -20,11 +20,16 @@ pub fn check(call: &ToolCall, ctx: &CheckContext) -> Option<String> {
     let stripped = strip_pm(raw_cmd);
 
     static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
+    static REDIRECT_RE: OnceLock<Regex> = OnceLock::new();
     static SFW_RE: OnceLock<Regex> = OnceLock::new();
     static ASSIGN_RE: OnceLock<Regex> = OnceLock::new();
     static VERB_RE: OnceLock<Regex> = OnceLock::new();
 
-    let split_re = SPLIT_RE.get_or_init(|| Regex::new(r"(\|\||&&|[|;&]|[0-9]?>>?|<)").unwrap());
+    // A redirect and its target are dropped, so the target of `> npx` is never read as a command word. Digits
+    // name a file descriptor only as a whole word, so `python3.12>log` keeps its digits.
+    let redirect_re = REDIRECT_RE
+        .get_or_init(|| Regex::new(r"(?:(^|\s)[0-9]+)?(?:>\||>>?|<<?<?)&?[ \t]*[^\s;&|<>()]*").unwrap());
+    let split_re = SPLIT_RE.get_or_init(|| Regex::new(r"(\|\||&&|[|;&])").unwrap());
     let sfw_re = SFW_RE.get_or_init(|| Regex::new(r"(^|\s)sfw\s").unwrap());
     let assign_re =
         ASSIGN_RE.get_or_init(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*=[^\s]*\s*").unwrap());
@@ -34,7 +39,8 @@ pub fn check(call: &ToolCall, ctx: &CheckContext) -> Option<String> {
 
     let shims_prefix = format!("{}/", ctx.sfw_shims_dir.to_string_lossy().trim_end_matches('/'));
 
-    for seg in split_re.replace_all(&stripped, "\n").lines() {
+    let unredirected = redirect_re.replace_all(&stripped, "${1} ");
+    for seg in split_re.replace_all(&unredirected, "\n").lines() {
         if seg.is_empty() || sfw_re.is_match(seg) {
             continue;
         }
@@ -638,6 +644,42 @@ fn is_pip_resolving_subcommand(args: &[&str]) -> bool {
     false
 }
 
+/// The text of a quoted word that names a package manager or a Python interpreter, by path or by bare name, and
+/// where that word ends, as in `"$HOME/.local/bin/uv"` or `"python3"`. That word is a command, not data, so the rule
+/// reads it as it reads the same word without quotes. Any other quoted text gives `None`.
+fn quoted_command_word(
+    chars: &[char],
+    start: usize,
+    quote: char,
+    ansi: bool,
+) -> Option<(String, usize)> {
+    let mut inner = String::new();
+    let mut i = start + 1;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == quote {
+            let mut words = inner.split_whitespace();
+            let word = words.next()?;
+            let base = basename(word);
+            let is_command = words.next().is_none()
+                && !word.contains(|ch: char| {
+                    matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`')
+                })
+                && (PM_NAMES.contains(&base) || is_python_name(base));
+            return is_command.then_some((inner, i + 1));
+        }
+        if c == '\\' && (quote == '"' || ansi) {
+            i += 1;
+            if i >= chars.len() {
+                return None;
+            }
+        }
+        inner.push(c);
+        i += 1;
+    }
+    None
+}
+
 fn strip_pm(text: &str) -> String {
     static NESTED_RE: OnceLock<Regex> = OnceLock::new();
     let nested_re = NESTED_RE.get_or_init(|| {
@@ -650,6 +692,7 @@ fn strip_pm(text: &str) -> String {
     let mut delim: Option<String> = None;
     let mut nested = false;
     let mut body = String::new();
+    let mut body_skips_newline = false;
 
     for line in text.split('\n') {
         if let Some(ref d) = delim {
@@ -678,7 +721,9 @@ fn strip_pm(text: &str) -> String {
                     continue;
                 }
                 if c == '\\' && (quote == '"' || ansi) {
-                    if nested {
+                    // In a program in double quotes, \" is a quote and \\ a backslash. The program is checked as the
+                    // shell reads it, so the backslash before either stays out.
+                    if nested && !(quote == '"' && i + 1 < len && matches!(chars[i + 1], '"' | '\\')) {
                         body.push(c);
                     }
                     i += 1;
@@ -687,6 +732,10 @@ fn strip_pm(text: &str) -> String {
                             body.push(chars[i]);
                         }
                         i += 1;
+                    } else if nested && quote == '"' {
+                        // A backslash that ends the line continues the program on the next one.
+                        body.pop();
+                        body_skips_newline = true;
                     }
                     continue;
                 }
@@ -743,6 +792,16 @@ fn strip_pm(text: &str) -> String {
                 if nested_re.is_match(seg) {
                     nested = true;
                     body.clear();
+                } else if let Some((word, end)) = quoted_command_word(&chars, i, c, ansi) {
+                    // `$"python3"` and `$'python3'` run the bare word.
+                    if out.ends_with('$') {
+                        out.pop();
+                    }
+                    out.push_str(&word);
+                    i = end;
+                    q = None;
+                    ansi = false;
+                    continue;
                 } else {
                     out.push_str("__literal__");
                 }
@@ -753,10 +812,25 @@ fn strip_pm(text: &str) -> String {
             out.push(c);
             i += 1;
         }
-        if nested && q.is_some() {
+        if nested && q.is_some() && !body_skips_newline {
             body.push('\n');
         }
-        out.push('\n');
+        body_skips_newline = false;
+        if q.is_some() {
+            // A newline inside quoted text is data and ends no command.
+            out.push(' ');
+        } else if ends_with_continuation(&out) {
+            // The shell drops a backslash and the newline after it, so one line runs on.
+            out.pop();
+        } else {
+            out.push('\n');
+        }
     }
     out
+}
+
+/// True when `out` ends with a backslash that escapes its newline, which joins two lines. A line that ends in two
+/// backslashes ends there: the shell keeps one.
+fn ends_with_continuation(out: &str) -> bool {
+    out.chars().rev().take_while(|ch| *ch == '\\').count() % 2 == 1
 }
