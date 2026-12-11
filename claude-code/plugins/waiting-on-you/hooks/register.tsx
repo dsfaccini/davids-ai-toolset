@@ -8,9 +8,18 @@ const TITLE = 'Waiting on you'
 const items = atom({ plugin: 'waiting-on-you', key: 'items' }, [], {
   shape: 'items-2',
 })
+const dismissing = atom({ plugin: 'waiting-on-you', key: 'dismissing' }, [], {
+  shape: 'dismissing-1',
+})
 // What the user has typed in each item's note field, by item id. It is not in
 // $.state, where reading it while drawing would redraw the pane on each key.
 const drafts = new Map<string, string>()
+// Lines for the agent about items the user dismissed, attached to the next prompt
+// so a dismiss starts no turn.
+const dismissedNotes: string[] = []
+// How each background task this process heard end did so, by task id, so add can
+// refuse to watch a task that already ended.
+const endedTasks = new Map<string, TaskEnd>()
 
 const noteKey = (item: WaitingItem) => `note-${item.id}`
 
@@ -69,6 +78,8 @@ const toItem = (id: string, input: Readonly<Record<string, unknown>>): WaitingIt
     return undefined
   }
   const options = texts(input.options)
+  const watch = text(input.watch)
+  const dismissOn = Array.isArray(input.dismissOn) ? input.dismissOn.filter(Number.isInteger) : []
 
   return {
     id,
@@ -77,8 +88,62 @@ const toItem = (id: string, input: Readonly<Record<string, unknown>>): WaitingIt
     unblocks: text(input.unblocks),
     options,
     textAnswer: options === undefined && input.textAnswer === true ? true : undefined,
+    watch,
+    dismissOn: watch !== undefined && dismissOn.length > 0 ? dismissOn : undefined,
   }
 }
+
+// How a background task ended: an exit code, or stopped (killed, or still running
+// when the session ended). A task that reports no code (a Monitor, a subagent)
+// exits 0 when it completed and 1 when it failed.
+type TaskEnd = { exit: number } | { stopped: true }
+
+const describeEnd = (end: TaskEnd): string => ('exit' in end ? `exited ${end.exit}` : 'stopped')
+
+const tag = (block: string, name: string): string[] =>
+  [...block.matchAll(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, 'g'))].map(match => (match[1] ?? '').trim())
+
+// Reads Claude Code's <task-notification> blocks: each names its task ids, its
+// status (completed, failed, killed, stopped) and, in its summary, the exit code.
+// Status alone misleads: grep's exit 1 arrives as "completed (exit code 1: ...)".
+const taskEnds = (prompt: string): Map<string, TaskEnd> => {
+  const ends = new Map<string, TaskEnd>()
+  for (const block of tag(prompt, 'task-notification')) {
+    const status = tag(block, 'status')[0]
+    const summary = tag(block, 'summary')[0] ?? ''
+    if (status === undefined || /is waiting on its own background work/.test(summary)) {
+      continue
+    }
+    const code = [...summary.matchAll(/exit code (-?\d+)/g)].at(-1)?.[1]
+    const end: TaskEnd | undefined =
+      status === 'killed' || status === 'stopped'
+        ? { stopped: true }
+        : code !== undefined
+          ? { exit: Number(code) }
+          : status === 'completed'
+            ? { exit: 0 }
+            : status === 'failed'
+              ? { exit: 1 }
+              : undefined
+    if (end !== undefined) {
+      for (const id of tag(block, 'task-id')) {
+        ends.set(id, end)
+      }
+    }
+  }
+
+  return ends
+}
+
+const clears = (item: WaitingItem, end: TaskEnd): boolean =>
+  'exit' in end && (item.dismissOn === undefined || item.dismissOn.includes(end.exit))
+
+const watchLine = (item: WaitingItem): string | undefined =>
+  item.watch === undefined
+    ? undefined
+    : item.watchEnded !== undefined
+      ? `its watch ${item.watchEnded}, so it stays until you answer`
+      : `clears itself when its watch exits${item.dismissOn === undefined ? '' : ` ${item.dismissOn.join(' or ')}`}`
 
 // A terminal can't scroll a pane sideways, and Markdown draws a table at full
 // width, so a table wider than the pane wraps the tail of each row onto the
@@ -212,6 +277,19 @@ const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, ty
   await $.prompt.submit({ text: lines.filter(line => line).join('\n') })
 }
 
+// Takes an item off without an answer. It starts no turn: the agent reads that
+// the user dismissed it beside the next prompt.
+const dismiss = async ($: EngineInterface, item: WaitingItem) => {
+  const left = await read($, items)
+  await update($, items, all => all.filter(one => one.id !== item.id), { lasts: 'transcript' })
+  await update($, dismissing, all => all.filter(id => id !== item.id))
+  drafts.delete(item.id)
+  dismissedNotes.push(`waiting-on-you: the user dismissed the item "${item.title}" [${item.id}] without answering it.`)
+  if (left.length === 1) {
+    await $.ui.close({ id: PANE })
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const now = await $.clock.now()
@@ -253,6 +331,8 @@ export const register: Register = on => {
         'A prompt tells you when the user answers, with the answer.',
         'Never ask for a secret this way: the answer lands in the transcript.',
         'Call resolve if you see the item done first, or it stops mattering.',
+        'When a background task you started watches for the thing itself (a PR merging, an approval), pass its id as watch: the item clears itself when the task exits with a code in dismissOn, or with any code when dismissOn is omitted. A stopped task leaves the item.',
+        "The task's notification then tells you whether the item cleared.",
       ].join(' '),
       inputSchema: {
         type: 'object',
@@ -277,6 +357,17 @@ export const register: Register = on => {
           textAnswer: {
             type: 'boolean',
             description: 'The answer is a typed value: the item shows no done button. Ignored when options are given.',
+          },
+          watch: {
+            type: 'string',
+            description:
+              'The id of a background task you started (a run_in_background command, a Monitor, a background agent) whose exit clears the item.',
+          },
+          dismissOn: {
+            type: 'array',
+            items: { type: 'integer' },
+            description:
+              'The exit codes of the watch task that clear the item, such as [0, 3] for an approval wait that exits 0 approved and 3 denied. Omitted, any exit clears it. A task that reports no code counts as 0 when it completes and 1 when it fails.',
           },
         },
         required: ['title'],
@@ -308,6 +399,46 @@ export const register: Register = on => {
     }
   })
 
+  // A background task's end clears the items that watch it, and the agent reads
+  // what happened beside that task's notification. The user's dismissals since
+  // the last prompt go beside whatever prompt comes next.
+  on('prompt.submit', async ($, e, next) => {
+    if (e.command !== undefined) {
+      return next(e)
+    }
+    const notes = dismissedNotes.splice(0)
+    if (e.origin.kind === 'task-notification') {
+      const ends = taskEnds(e.text)
+      for (const [id, end] of ends) {
+        endedTasks.set(id, end)
+      }
+      const endOf = (item: WaitingItem) =>
+        item.watch === undefined || item.watchEnded !== undefined ? undefined : ends.get(item.watch)
+      const list = await read($, items)
+      const left = list.flatMap(item => {
+        const end = endOf(item)
+        if (end === undefined) {
+          return [item]
+        }
+        const head = `waiting-on-you: task ${item.watch} ${describeEnd(end)}, so the item "${item.title}" [${item.id}]`
+        if (clears(item, end)) {
+          notes.push(`${head} left the pane.`)
+          return []
+        }
+        notes.push(`${head} stays on the pane until the user answers it or you resolve it.`)
+        return [{ ...item, watchEnded: describeEnd(end) }]
+      })
+      if (list.some(item => endOf(item) !== undefined)) {
+        await update($, items, () => left, { lasts: 'transcript' })
+        if (left.length === 0) {
+          await $.ui.close({ id: PANE })
+        }
+      }
+    }
+
+    return notes.length === 0 ? next(e) : next({ ...e, context: [...(e.context ?? []), notes.join('\n')] })
+  })
+
   // The answer goes to the main session's prompt, which a subagent never reads.
   for (const tool of ['mcp__waiting-on-you__add', 'mcp__waiting-on-you__resolve']) {
     on('tool.offer', { tool }, ($, e, next) => (e.agentId === undefined ? next(e) : { isOffered: false }))
@@ -317,6 +448,10 @@ export const register: Register = on => {
     const item = toItem(e.tool_use_id.slice(-6), e)
     if (item === undefined) {
       return { deny: 'title is required' }
+    }
+    const ended = item.watch === undefined ? undefined : endedTasks.get(item.watch)
+    if (ended !== undefined) {
+      return { deny: `task ${item.watch} already ${describeEnd(ended)}; add the item without watch if the user still needs to act` }
     }
     await update($, items, list => [...list, item], { lasts: 'transcript' })
     void $.ui.open({ id: PANE, title: TITLE })
@@ -360,6 +495,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Input, Markdown, Text } = $.ui.resolve(e)
     const list = await read($, items)
+    const confirming = await read($, dismissing)
     // A dialog holds the keyboard, so an Input gets no keys: what the user types
     // there goes to the dialog, where a digit picks an option.
     const Client =
@@ -378,7 +514,14 @@ export const register: Register = on => {
         )}
         {list.map(item => (
           <Box flexDirection="column" marginTop={1}>
-            <Text bold>{item.title}</Text>
+            <Box justifyContent="space-between" columnGap={1}>
+              <Text bold>{item.title}</Text>
+              <Button
+                key={`dismiss-${item.id}`}
+                label="✕"
+                onPress={() => update($, dismissing, all => (all.includes(item.id) ? all : [...all, item.id]))}
+              />
+            </Box>
             {item.detail !== undefined && (
               <Markdown
                 key={`detail-${item.id}`}
@@ -386,17 +529,32 @@ export const register: Register = on => {
               />
             )}
             {item.unblocks !== undefined && <Text dimColor>unblocks: {item.unblocks}</Text>}
-            <Box flexWrap="wrap" columnGap={1}>
-              {(item.options ?? (item.textAnswer === true ? [] : [undefined])).map((option, i) => (
+            {item.watch !== undefined && <Text dimColor>{watchLine(item)}</Text>}
+            {confirming.includes(item.id) && (
+              <Box flexWrap="wrap" columnGap={1}>
+                <Text>Dismiss without answering? The agent reads it on its next turn.</Text>
+                <Button key={`dismiss-yes-${item.id}`} label="dismiss" onPress={() => dismiss($, item)} />
                 <Button
-                  key={option === undefined ? item.id : `${item.id}-${i}`}
-                  label={option ?? 'done'}
-                  variant={option === undefined ? 'primary' : undefined}
-                  onPress={() => finish($, item, option)}
+                  key={`dismiss-no-${item.id}`}
+                  label="keep"
+                  variant="primary"
+                  onPress={() => update($, dismissing, all => all.filter(id => id !== item.id))}
                 />
-              ))}
-            </Box>
-            {Client === undefined ? (
+              </Box>
+            )}
+            {!confirming.includes(item.id) && (
+              <Box flexWrap="wrap" columnGap={1}>
+                {(item.options ?? (item.textAnswer === true ? [] : [undefined])).map((option, i) => (
+                  <Button
+                    key={option === undefined ? item.id : `${item.id}-${i}`}
+                    label={option ?? 'done'}
+                    variant={option === undefined ? 'primary' : undefined}
+                    onPress={() => finish($, item, option)}
+                  />
+                ))}
+              </Box>
+            )}
+            {confirming.includes(item.id) ? undefined : Client === undefined ? (
               <Input
                 key={noteKey(item)}
                 value={drafts.get(item.id)}

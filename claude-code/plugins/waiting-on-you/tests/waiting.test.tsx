@@ -48,6 +48,7 @@ const engine = (
   } = {},
 ) => {
   const submitted: string[] = []
+  const contexts: (readonly string[])[] = []
   const opened: string[] = []
   const closed: string[] = []
   on('store.get', (_, e) => ({ value: stored.get(e.key) }))
@@ -75,6 +76,7 @@ const engine = (
   })
   on('prompt.submit', (_, e) => {
     submitted.push(e.text)
+    contexts.push(e.context ?? [])
 
     return { text: e.text }
   })
@@ -83,7 +85,7 @@ const engine = (
   on('session.messages', () => ({ value: messages }))
   on('clock.now', () => ({ value: 10_000_000_000 }))
 
-  return { submitted, opened, closed, stored }
+  return { submitted, contexts, opened, closed, stored }
 }
 
 test('an added item shows in the band and pane; done tells the agent', async ($, on) => {
@@ -392,4 +394,115 @@ test('the system prompt gets the rule only where the add tool is offered', async
   expect(main.sections.map(section => section.id)).toEqual(['intro', 'waiting-on-you:asking'])
   expect(main.sections[1]?.text).toContain('Use AskUserQuestion only when you cannot continue without the answer.')
   expect(sub.sections.map(section => section.id)).toEqual(['intro'])
+})
+
+const notification = (lines: string[]) =>
+  ['<task-notification>', ...lines, '</task-notification>'].join('\n')
+
+const shellEnd = (taskId: string, end: string) =>
+  notification([
+    `<task-id>${taskId}</task-id>`,
+    `<status>${end.startsWith('failed') ? 'failed' : 'completed'}</status>`,
+    `<summary>Background command "Wait for approval, exit code 9 in the name" ${end}</summary>`,
+  ])
+
+const taskNotice = ($: TestEngine, text: string) => $.prompt.submit({ text, wait: false, origin: { kind: 'task-notification' } })
+
+test('a watch task that exits with a listed code clears its item and tells the agent beside the notification', async ($, on) => {
+  const { submitted, contexts, closed } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_watch1',
+    title: 'Approve the push',
+    watch: 'bapprove1',
+    dismissOn: [0, 3],
+  })
+  const pane = await mountPane($)
+  expect((await pane.find({ type: 'Text', text: /clears itself/ }))?.text).toBe(
+    'clears itself when its watch exits 0 or 3',
+  )
+  await pane.unmount()
+
+  await taskNotice($, shellEnd('bother1', 'completed (exit code 0)'))
+  await taskNotice($, shellEnd('bapprove1', 'failed with exit code 3'))
+
+  expect(contexts.at(-1)).toEqual([
+    'waiting-on-you: task bapprove1 exited 3, so the item "Approve the push" [watch1] left the pane.',
+  ])
+  expect(closed).toEqual(['waiting-on-you'])
+  expect(submitted).toHaveLength(2)
+  const after = await mountPane($)
+  expect((await after.find({ type: 'Text' }))?.text).toBe('Nothing waiting on you.')
+  await after.unmount()
+})
+
+test('an unlisted exit or a stopped watch leaves the item, marked, and the agent is told', async ($, on) => {
+  const { contexts } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_grep01',
+    title: 'Merge the PR',
+    watch: 'bgrep1',
+    dismissOn: [0],
+  })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_stop01', title: 'Plug in the card', watch: 'bstop1' })
+
+  await taskNotice($, shellEnd('bgrep1', 'completed (exit code 1: No matches found)'))
+  await taskNotice(
+    $,
+    notification([
+      '<task-id>bstop1</task-id>',
+      '<task-id>__orphan_summary__:shell</task-id>',
+      '<status>stopped</status>',
+      "<summary>Background shell command didn't finish before the previous session ended</summary>",
+    ]),
+  )
+
+  expect(contexts).toEqual([
+    [
+      'waiting-on-you: task bgrep1 exited 1, so the item "Merge the PR" [grep01] stays on the pane until the user answers it or you resolve it.',
+    ],
+    [
+      'waiting-on-you: task bstop1 stopped, so the item "Plug in the card" [stop01] stays on the pane until the user answers it or you resolve it.',
+    ],
+  ])
+  const pane = await mountPane($)
+  expect((await pane.find({ type: 'Text', text: /its watch exited 1/ }))?.text).toBe(
+    'its watch exited 1, so it stays until you answer',
+  )
+  expect((await pane.find({ type: 'Text', text: /its watch stopped/ }))?.text).toBe(
+    'its watch stopped, so it stays until you answer',
+  )
+  await pane.unmount()
+  const refused = await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_late01', title: 'Late', watch: 'bgrep1' })
+  expect(refused.isError).toBe(true)
+  expect(refused.text).toBe('task bgrep1 already exited 1; add the item without watch if the user still needs to act')
+})
+
+test('the dismiss button asks first; a dismiss starts no turn and the agent reads it beside the next prompt', async ($, on) => {
+  const { submitted, contexts, closed } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_dism01', title: 'Merge the PR' })
+
+  const pane = await mountPane($)
+  await pane.press({ key: 'dismiss-dism01' })
+  expect(await pane.find({ type: 'Button', key: 'dism01' })).toBeUndefined()
+  await pane.press({ key: 'dismiss-no-dism01' })
+  expect(await pane.find({ type: 'Button', key: 'dism01' })).toBeDefined()
+  await pane.press({ key: 'dismiss-dism01' })
+  await pane.press({ key: 'dismiss-yes-dism01' })
+
+  expect(submitted).toEqual([])
+  expect(closed).toEqual(['waiting-on-you'])
+  expect((await pane.find({ type: 'Text' }))?.text).toBe('Nothing waiting on you.')
+  await pane.unmount()
+
+  await $.prompt.submit({ text: 'next thing', wait: false, origin: { kind: 'composer' } })
+  await $.prompt.submit({ text: 'and another', wait: false, origin: { kind: 'composer' } })
+  expect(contexts).toEqual([
+    ['waiting-on-you: the user dismissed the item "Merge the PR" [dism01] without answering it.'],
+    [],
+  ])
 })

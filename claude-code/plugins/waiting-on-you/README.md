@@ -6,6 +6,10 @@ The agent calls `add` for anything it needs from you that does not block it righ
 
 Answer an item on the pane: press **done** or one of its option buttons, or type in its note field. A button sends the note along; Enter in the field sends the note alone. The mod sends your answer to the agent as a prompt, which runs once the agent's current turn ends.
 
+To drop an item without answering, press its **✕** and confirm. That starts no turn: the agent reads that you dismissed it beside its next prompt.
+
+An item can clear itself. When the agent has a background task watching for the thing itself, such as a PR merging or an approval, it passes that task's id as `watch`. When the task exits with a code in `dismissOn` (any code, when it gives none), the item leaves the pane and the agent reads so beside the task's notification. Any other exit, or a stopped task, leaves the item on the pane with a line saying how its watch ended.
+
 ## Install
 
 At a Claude Code prompt:
@@ -24,7 +28,7 @@ The plugin adds a short rule to the system prompt of every session offered `add`
 
 ## Tools
 
-- `mcp__waiting-on-you__add`: `title`, plus optional `detail` (Markdown: the command, link or path), `unblocks` (what the agent does next), and either `options` (one button each) or `textAnswer` (the answer is the note field; no done button). Returns the item's id.
+- `mcp__waiting-on-you__add`: `title`, plus optional `detail` (Markdown: the command, link or path), `unblocks` (what the agent does next), either `options` (one button each) or `textAnswer` (the answer is the note field; no done button), and `watch` (a background task's id) with `dismissOn` (the exit codes that clear the item). Returns the item's id, or refuses a `watch` task that already ended.
 - `mcp__waiting-on-you__resolve`: `id`. Removes an item the agent saw done, or no longer needs.
 
 ## Where it shows
