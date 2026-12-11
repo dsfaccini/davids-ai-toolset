@@ -80,6 +80,71 @@ const toItem = (id: string, input: Readonly<Record<string, unknown>>): WaitingIt
   }
 }
 
+// A terminal can't scroll a pane sideways, and Markdown draws a table at full
+// width, so a table wider than the pane wraps the tail of each row onto the
+// next line. Such a table becomes one bullet per row; one that fits stays.
+const FENCE = /^\s*(```|~~~)/
+const DELIMITER_ROW = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/
+
+const cells = (row: string): string[] =>
+  row
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/(?<!\\)\|$/, '')
+    .split(/(?<!\\)\|/)
+    .map(cell => cell.trim().replace(/\\\|/g, '|'))
+
+// Terminal cells a cell's text takes once its code and bold marks are drawn.
+// A code point from U+1100 counts two, wide or not, so the guess errs wide.
+const cellWidth = (cell: string): number =>
+  [...cell.replace(/`|\*\*|__/g, '')].reduce((sum, char) => sum + ((char.codePointAt(0) ?? 0) >= 0x1100 ? 2 : 1), 0)
+
+const tableWidth = (header: string[], rows: string[][]): number =>
+  header.reduce((sum, _, i) => sum + Math.max(...[header, ...rows].map(row => cellWidth(row[i] ?? ''))) + 3, 1)
+
+const bullet = (header: string[], row: string[]): string =>
+  row.flatMap((cell, i) => (cell === '' ? [] : [header[i] ? `${header[i]}: ${cell}` : cell])).join(' · ')
+
+const fitTables = (markdown: string, columns: number): string => {
+  const lines = markdown.split('\n')
+  const out: string[] = []
+  let fence: string | undefined
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i] ?? ''
+    const marker = FENCE.exec(line)?.[1]
+    if (marker !== undefined) {
+      fence = fence === undefined ? marker : fence === marker ? undefined : fence
+    }
+    const delimiter = lines[i + 1]
+    if (
+      fence !== undefined ||
+      !line.includes('|') ||
+      delimiter === undefined ||
+      !delimiter.includes('|') ||
+      !DELIMITER_ROW.test(delimiter)
+    ) {
+      out.push(line)
+      i += 1
+      continue
+    }
+    let end = i + 2
+    while (end < lines.length && (lines[end] ?? '').includes('|') && (lines[end] ?? '').trim() !== '') {
+      end += 1
+    }
+    const header = cells(line)
+    const rows = lines.slice(i + 2, end).map(cells)
+    if (tableWidth(header, rows) <= columns) {
+      out.push(...lines.slice(i, end))
+    } else {
+      out.push(...rows.map(row => bullet(header, row)).filter(item => item !== '').map(item => `- ${item}`))
+    }
+    i = end
+  }
+
+  return out.join('\n')
+}
+
 type SessionMessage = {
   role: string
   text: string
@@ -314,7 +379,12 @@ export const register: Register = on => {
         {list.map(item => (
           <Box flexDirection="column" marginTop={1}>
             <Text bold>{item.title}</Text>
-            {item.detail !== undefined && <Markdown key={`detail-${item.id}`} text={item.detail} />}
+            {item.detail !== undefined && (
+              <Markdown
+                key={`detail-${item.id}`}
+                text={e.surface === 'terminal' ? fitTables(item.detail, e.props.bodyColumns) : item.detail}
+              />
+            )}
             {item.unblocks !== undefined && <Text dimColor>unblocks: {item.unblocks}</Text>}
             <Box flexWrap="wrap" columnGap={1}>
               {(item.options ?? (item.textAnswer === true ? [] : [undefined])).map((option, i) => (

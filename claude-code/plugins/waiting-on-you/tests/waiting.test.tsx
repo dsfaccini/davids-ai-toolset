@@ -208,6 +208,43 @@ test('a half-typed note carries over when a dialog opens and closes', async ($, 
   await after.unmount()
 })
 
+test('a table wider than the pane becomes one bullet per row; a table that fits and a fenced one stay', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const wide = [
+    'By model:',
+    '',
+    '| Period | Model | Hit the cap |',
+    '|---|---|---|',
+    '| 11/26 to 12/08 | `glm-5.3-flash` | 4.5% |',
+    '| since #47 | `deepseek-v4.1-flash-fast` | |',
+    '',
+    'Then ship.',
+  ].join('\n')
+  const fits = '| a | b |\n|:-|-:|\n| 1 | 2 |'
+  const fenced = ['```', '| Period | Model | Hit the cap | Median requests |', '|---|---|---|---|', '```'].join('\n')
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_wide01', title: 'Wide', detail: wide })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_fits01', title: 'Fits', detail: fits })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_fenc01', title: 'Fenced', detail: fenced })
+
+  const pane = await mountPane($)
+  const detail = async (id: string) => (await pane.find({ type: 'Markdown', key: `detail-${id}` }))?.props.text
+
+  expect(await detail('wide01')).toBe(
+    [
+      'By model:',
+      '',
+      '- Period: 11/26 to 12/08 · Model: `glm-5.3-flash` · Hit the cap: 4.5%',
+      '- Period: since #47 · Model: `deepseek-v4.1-flash-fast`',
+      '',
+      'Then ship.',
+    ].join('\n'),
+  )
+  expect(await detail('fits01')).toBe(fits)
+  expect(await detail('fenc01')).toBe(fenced)
+  await pane.unmount()
+})
+
 test('resolve takes an item off without a prompt', async ($, on) => {
   const { submitted } = engine(on)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
