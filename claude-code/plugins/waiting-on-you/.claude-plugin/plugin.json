@@ -1,6 +1,6 @@
 {
   "name": "waiting-on-you",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "A pane of actions and questions the agent is waiting on you for; it keeps working and hears your answer",
   "author": { "name": "dsfaccini" },
   "types": "./types/index.d.ts"

@@ -32,6 +32,9 @@ const noteLabels = (item: WaitingItem) =>
 const SAVED_FOR_MS = 30 * 24 * 60 * 60 * 1000
 
 const savedKey = async ($: EngineInterface) => `items:${await $.session.id()}`
+// The ids of the items the user dismissed in a session. A dismissal leaves no
+// line in the transcript, so a resume that replays the transcript reads these.
+const dismissedKey = async ($: EngineInterface) => `dismissed:${await $.session.id()}`
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -44,6 +47,9 @@ const savedItems = (value: unknown): WaitingItem[] =>
 
 const savedAt = (value: unknown): number =>
   isRecord(value) && typeof value.savedAt === 'number' ? value.savedAt : 0
+
+const savedIds = (value: unknown): string[] =>
+  isRecord(value) && Array.isArray(value.ids) ? value.ids.filter((id): id is string => typeof id === 'string') : []
 
 const ADD = 'mcp__waiting-on-you__add'
 const RESOLVE = 'mcp__waiting-on-you__resolve'
@@ -93,9 +99,10 @@ const toItem = (id: string, input: Readonly<Record<string, unknown>>): WaitingIt
   }
 }
 
-// How a background task ended: an exit code, or stopped (killed, or still running
-// when the session ended). A task that reports no code (a Monitor, a subagent)
-// exits 0 when it completed and 1 when it failed.
+// How a background task ended: an exit code, or stopped (killed, still running
+// when the session ended, or a subagent cut off at its turn limit). A task that
+// reports no code (a subagent, a Monitor whose stream ended) exits 0 when it
+// completed and 1 when it failed.
 type TaskEnd = { exit: number } | { stopped: true }
 
 const describeEnd = (end: TaskEnd): string => ('exit' in end ? `exited ${end.exit}` : 'stopped')
@@ -104,19 +111,23 @@ const tag = (block: string, name: string): string[] =>
   [...block.matchAll(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, 'g'))].map(match => (match[1] ?? '').trim())
 
 // Reads Claude Code's <task-notification> blocks: each names its task ids, its
-// status (completed, failed, killed, stopped) and, in its summary, the exit code.
-// Status alone misleads: grep's exit 1 arrives as "completed (exit code 1: ...)".
+// status (completed, failed, killed, stopped) and, in its summary, the exit code:
+// "completed (exit code 1: ...)" for a command, "script failed (exit 2)" for a
+// Monitor. Status alone misleads: grep's exit 1 arrives as completed. The summary
+// quotes the task's description first, which the agent wrote and may itself say
+// "exit code 0", so only what follows the closing quote is read.
 const taskEnds = (prompt: string): Map<string, TaskEnd> => {
   const ends = new Map<string, TaskEnd>()
   for (const block of tag(prompt, 'task-notification')) {
     const status = tag(block, 'status')[0]
     const summary = tag(block, 'summary')[0] ?? ''
-    if (status === undefined || /is waiting on its own background work/.test(summary)) {
+    const outcome = summary.slice(summary.lastIndexOf('"') + 1)
+    if (status === undefined || /is waiting on its own background work/.test(outcome)) {
       continue
     }
-    const code = [...summary.matchAll(/exit code (-?\d+)/g)].at(-1)?.[1]
+    const code = /exit(?: code)? (-?\d+)/.exec(outcome)?.[1]
     const end: TaskEnd | undefined =
-      status === 'killed' || status === 'stopped'
+      status === 'killed' || status === 'stopped' || /turn limit/.test(outcome)
         ? { stopped: true }
         : code !== undefined
           ? { exit: Number(code) }
@@ -137,6 +148,27 @@ const taskEnds = (prompt: string): Map<string, TaskEnd> => {
 
 const clears = (item: WaitingItem, end: TaskEnd): boolean =>
   'exit' in end && (item.dismissOn === undefined || item.dismissOn.includes(end.exit))
+
+// Applies ended tasks to the items watching them: a clearing exit takes the item
+// off, any other end marks it. Returns what is left and a line per item for the agent.
+const settle = (list: readonly WaitingItem[], ends: ReadonlyMap<string, TaskEnd>) => {
+  const notes: string[] = []
+  const left = list.flatMap(item => {
+    const end = item.watch === undefined || item.watchEnded !== undefined ? undefined : ends.get(item.watch)
+    if (end === undefined) {
+      return [item]
+    }
+    const head = `waiting-on-you: task ${item.watch} ${describeEnd(end)}, so the item "${item.title}" [${item.id}]`
+    if (clears(item, end)) {
+      notes.push(`${head} left the pane.`)
+      return []
+    }
+    notes.push(`${head} stays on the pane until the user answers it or you resolve it.`)
+    return [{ ...item, watchEnded: describeEnd(end) }]
+  })
+
+  return { left, notes }
+}
 
 const watchLine = (item: WaitingItem): string | undefined =>
   item.watch === undefined
@@ -250,10 +282,44 @@ const fromMessages = (messages: readonly SessionMessage[]): WaitingItem[] => {
           open.delete(match[1])
         }
       }
+      // A task notification replays as a user message: it ends watches again.
+      const ends = taskEnds(message.text)
+      for (const [id, end] of ends) {
+        endedTasks.set(id, end)
+      }
+      const { left } = settle([...open.values()], ends)
+      open.clear()
+      for (const item of left) {
+        open.set(item.id, item)
+      }
     }
   }
 
   return [...open.values()]
+}
+
+// Takes an item off the pane, and closes the pane when it held the last one.
+// False when the item was gone already, as on a second press before the redraw.
+const take = async ($: EngineInterface, id: string): Promise<boolean> => {
+  let isTaken = false
+  let isEmptied = false
+  await update(
+    $,
+    items,
+    all => {
+      const left = all.filter(one => one.id !== id)
+      isTaken = left.length < all.length
+      isEmptied = isTaken && left.length === 0
+      return left
+    },
+    { lasts: 'transcript' },
+  )
+  drafts.delete(id)
+  if (isEmptied) {
+    await $.ui.close({ id: PANE })
+  }
+
+  return isTaken
 }
 
 const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, typed?: string) => {
@@ -261,11 +327,8 @@ const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, ty
   if (choice === undefined && note === undefined && (typed !== undefined || item.textAnswer === true)) {
     return
   }
-  const left = await read($, items)
-  await update($, items, all => all.filter(one => one.id !== item.id), { lasts: 'transcript' })
-  drafts.delete(item.id)
-  if (left.length === 1) {
-    await $.ui.close({ id: PANE })
+  if (!(await take($, item.id))) {
+    return
   }
   const head = `on the "${TITLE}" pane: ${item.title} [${item.id}]`
   const lines =
@@ -280,34 +343,39 @@ const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, ty
 // Takes an item off without an answer. It starts no turn: the agent reads that
 // the user dismissed it beside the next prompt.
 const dismiss = async ($: EngineInterface, item: WaitingItem) => {
-  const left = await read($, items)
-  await update($, items, all => all.filter(one => one.id !== item.id), { lasts: 'transcript' })
   await update($, dismissing, all => all.filter(id => id !== item.id))
-  drafts.delete(item.id)
-  dismissedNotes.push(`waiting-on-you: the user dismissed the item "${item.title}" [${item.id}] without answering it.`)
-  if (left.length === 1) {
-    await $.ui.close({ id: PANE })
+  if (!(await take($, item.id))) {
+    return
   }
+  dismissedNotes.push(`waiting-on-you: the user dismissed the item "${item.title}" [${item.id}] without answering it.`)
+  const key = await dismissedKey($)
+  const ids = savedIds(await $.store.get(key))
+  await $.store.set(key, { savedAt: await $.clock.now(), ids: [...ids, item.id] })
 }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const now = await $.clock.now()
     for (const key of await $.store.keys()) {
-      if (key.startsWith('items:') && now - savedAt(await $.store.get(key)) > SAVED_FOR_MS) {
+      if (
+        (key.startsWith('items:') || key.startsWith('dismissed:')) &&
+        now - savedAt(await $.store.get(key)) > SAVED_FOR_MS
+      ) {
         await $.store.delete(key)
       }
     }
     if ((await read($, items)).length === 0) {
       const key = await savedKey($)
       const fromStore = savedItems(await $.store.get(key))
-      const restored =
+      const dismissed = new Set(savedIds(await $.store.get(await dismissedKey($))))
+      const restored = (
         fromStore.length > 0
           ? fromStore
           : await $.session
               .messages()
               .then(fromMessages)
               .catch(() => [])
+      ).filter(item => !dismissed.has(item.id))
       if (restored.length > 0) {
         await update($, items, () => restored, { lasts: 'transcript' })
       }
@@ -367,7 +435,7 @@ export const register: Register = on => {
             type: 'array',
             items: { type: 'integer' },
             description:
-              'The exit codes of the watch task that clear the item, such as [0, 3] for an approval wait that exits 0 approved and 3 denied. Omitted, any exit clears it. A task that reports no code counts as 0 when it completes and 1 when it fails.',
+              'The exit codes of the watch task that clear the item, such as [0, 3] for an approval wait that exits 0 approved and 3 denied. Omitted, any exit clears it. A task that reports no exit code (a background agent, a Monitor whose stream ended) counts as 0 when it completes and 1 when it fails; an agent stopped at its turn limit counts as stopped.',
           },
         },
         required: ['title'],
@@ -406,37 +474,43 @@ export const register: Register = on => {
     if (e.command !== undefined) {
       return next(e)
     }
-    const notes = dismissedNotes.splice(0)
+    const dismissals = [...dismissedNotes]
+    const notes = [...dismissals]
     if (e.origin.kind === 'task-notification') {
       const ends = taskEnds(e.text)
       for (const [id, end] of ends) {
         endedTasks.set(id, end)
       }
-      const endOf = (item: WaitingItem) =>
-        item.watch === undefined || item.watchEnded !== undefined ? undefined : ends.get(item.watch)
-      const list = await read($, items)
-      const left = list.flatMap(item => {
-        const end = endOf(item)
-        if (end === undefined) {
-          return [item]
-        }
-        const head = `waiting-on-you: task ${item.watch} ${describeEnd(end)}, so the item "${item.title}" [${item.id}]`
-        if (clears(item, end)) {
-          notes.push(`${head} left the pane.`)
-          return []
-        }
-        notes.push(`${head} stays on the pane until the user answers it or you resolve it.`)
-        return [{ ...item, watchEnded: describeEnd(end) }]
-      })
-      if (list.some(item => endOf(item) !== undefined)) {
-        await update($, items, () => left, { lasts: 'transcript' })
-        if (left.length === 0) {
+      if (settle(await read($, items), ends).notes.length > 0) {
+        let isEmptied = false
+        await update(
+          $,
+          items,
+          all => {
+            const settled = settle(all, ends)
+            notes.splice(dismissals.length, Infinity, ...settled.notes)
+            isEmptied = all.length > 0 && settled.left.length === 0
+            return settled.left
+          },
+          { lasts: 'transcript' },
+        )
+        if (isEmptied) {
           await $.ui.close({ id: PANE })
         }
       }
     }
+    const result = await next(notes.length === 0 ? e : { ...e, context: [...(e.context ?? []), notes.join('\n')] })
+    // A dropped prompt reached nobody: its dismissals wait for the next one.
+    if (!('drop' in result)) {
+      for (const note of dismissals) {
+        const i = dismissedNotes.indexOf(note)
+        if (i >= 0) {
+          dismissedNotes.splice(i, 1)
+        }
+      }
+    }
 
-    return notes.length === 0 ? next(e) : next({ ...e, context: [...(e.context ?? []), notes.join('\n')] })
+    return result
   })
 
   // The answer goes to the main session's prompt, which a subagent never reads.
@@ -448,6 +522,9 @@ export const register: Register = on => {
     const item = toItem(e.tool_use_id.slice(-6), e)
     if (item === undefined) {
       return { deny: 'title is required' }
+    }
+    if (item.watch !== undefined && e.dismissOn !== undefined && item.dismissOn === undefined) {
+      return { deny: 'dismissOn needs at least one integer exit code; leave it out to clear the item on any exit' }
     }
     const ended = item.watch === undefined ? undefined : endedTasks.get(item.watch)
     if (ended !== undefined) {

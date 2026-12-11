@@ -41,10 +41,12 @@ const engine = (
     stored = new Map<string, unknown>(),
     sessionId = 'session-1',
     messages = [],
+    drops = () => false,
   }: {
     stored?: Map<string, unknown>
     sessionId?: string
     messages?: TestMessage[]
+    drops?: (text: string) => boolean
   } = {},
 ) => {
   const submitted: string[] = []
@@ -75,6 +77,9 @@ const engine = (
     return { value: undefined }
   })
   on('prompt.submit', (_, e) => {
+    if (drops(e.text)) {
+      return { drop: 'a hook beneath dropped it' }
+    }
     submitted.push(e.text)
     contexts.push(e.context ?? [])
 
@@ -505,4 +510,97 @@ test('the dismiss button asks first; a dismiss starts no turn and the agent read
     ['waiting-on-you: the user dismissed the item "Merge the PR" [dism01] without answering it.'],
     [],
   ])
+})
+
+const ended = (taskId: string, status: string, summary: string) =>
+  notification([`<task-id>${taskId}</task-id>`, `<status>${status}</status>`, `<summary>${summary}</summary>`])
+
+test('exit codes come from after the quoted description, for commands, Monitors and agents', async ($, on) => {
+  const { contexts } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const watch = async (id: string, task: string, dismissOn?: number[]) =>
+    $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: `toolu_${id}`, title: id, watch: task, dismissOn })
+  await watch('mon001', 'bmon1', [0])
+  await watch('lim001', 'alim1')
+  await watch('kil001', 'bkil1')
+  await watch('agt001', 'aagt1')
+
+  await taskNotice($, ended('bmon1', 'failed', 'Monitor "poll until merged, exit code 0 when merged" script failed (exit 2)'))
+  await taskNotice($, ended('alim1', 'completed', 'Agent "triage" stopped at its 40-turn limit (partial result returned)'))
+  await taskNotice($, ended('bkil1', 'killed', 'Background command "wait for CI" was stopped'))
+  await taskNotice($, ended('aagt1', 'completed', 'Agent "review" is waiting on its own background work'))
+  await taskNotice($, ended('aagt1', 'failed', 'Agent "review" failed: an API error'))
+
+  expect(contexts.map(lines => lines.join('\n').replace(/ so the item .*/, ''))).toEqual([
+    'waiting-on-you: task bmon1 exited 2,',
+    'waiting-on-you: task alim1 stopped,',
+    'waiting-on-you: task bkil1 stopped,',
+    '',
+    'waiting-on-you: task aagt1 exited 1,',
+  ])
+  expect(contexts[4]?.[0]).toContain('left the pane')
+})
+
+test('add refuses a dismissOn without an integer', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const refused = await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_empty1',
+    title: 'Merge',
+    watch: 'bx',
+    dismissOn: [],
+  })
+  expect(refused.isError).toBe(true)
+  expect(refused.text).toBe('dismissOn needs at least one integer exit code; leave it out to clear the item on any exit')
+})
+
+test('a double press dismisses once, and a dropped prompt keeps the dismissal for the next one', async ($, on) => {
+  const { contexts, stored } = engine(on, { drops: text => text === 'blocked' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_twice1', title: 'Merge the PR' })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_other1', title: 'Plug in the card' })
+
+  const pane = await mountPane($)
+  await pane.press({ key: 'dismiss-twice1' })
+  await Promise.all([pane.press({ key: 'dismiss-yes-twice1' }), pane.press({ key: 'dismiss-yes-twice1' })])
+  expect((await pane.find({ type: 'Text', text: /Plug in/ }))?.text).toBe('Plug in the card')
+  await pane.unmount()
+
+  await $.prompt.submit({ text: 'blocked', wait: false, origin: { kind: 'composer' } })
+  await $.prompt.submit({ text: 'next', wait: false, origin: { kind: 'composer' } })
+  expect(contexts).toEqual([['waiting-on-you: the user dismissed the item "Merge the PR" [twice1] without answering it.']])
+  expect(stored.get('dismissed:session-1')).toEqual({ savedAt: 10_000_000_000, ids: ['twice1'] })
+})
+
+test('a transcript replay drops dismissed and watch-cleared items and remembers the ended task', async ($, on) => {
+  const stored = new Map<string, unknown>([['dismissed:session-1', { savedAt: 9_999_000_000, ids: ['gone01'] }]])
+  const add = (id: string, input: Record<string, unknown>) => ({
+    tool_use_id: `toolu_0000${id}`,
+    tool: 'mcp__waiting-on-you__add',
+    input,
+  })
+  const messages: TestMessage[] = [
+    {
+      role: 'assistant',
+      text: '',
+      toolUses: [
+        add('gone01', { title: 'Dismissed' }),
+        add('clr001', { title: 'Cleared', watch: 'bclr1', dismissOn: [0] }),
+        add('kept01', { title: 'Kept', watch: 'bkept1', dismissOn: [0] }),
+      ],
+    },
+    { role: 'user', text: shellEnd('bclr1', 'completed (exit code 0)'), toolUses: [] },
+    { role: 'user', text: shellEnd('bkept1', 'failed with exit code 3'), toolUses: [] },
+  ]
+  engine(on, { stored, messages })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: /^Dismissed$/ })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: /^Cleared$/ })).toBeUndefined()
+  expect((await pane.find({ type: 'Text', text: /its watch/ }))?.text).toBe('its watch exited 3, so it stays until you answer')
+  await pane.unmount()
+  const refused = await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_late02', title: 'Late', watch: 'bclr1' })
+  expect(refused.text).toBe('task bclr1 already exited 0; add the item without watch if the user still needs to act')
 })
