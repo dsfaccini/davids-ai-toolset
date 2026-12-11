@@ -9,7 +9,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agy_tasks  # noqa: E402
 import store  # noqa: E402
+
+# How far before a watch was added a task-end message may have been written and still be read here.
+_TASK_END_LOOKBACK_SECONDS = 60.0
 
 
 def handle_hook(payload: dict[str, object]) -> dict[str, object]:
@@ -29,11 +33,20 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
     if event == "PreInvocation":
         store.record_pane_session(pane_id, conversation_id, cwd)
         answers = store.drain_pending_answers(conversation_id=conversation_id, pane_id=pane_id)
-        if not answers:
+        if conversation_id is not None:
+            # Antigravity wakes the agent as soon as a task ends, before the MCP server's next poll;
+            # checking here puts the watch's notice in the same model call as the task's own message.
+            watched = store.running_watches(conversation_id=conversation_id)
+            if watched:
+                since = min(item.created_at for item in watched) - _TASK_END_LOOKBACK_SECONDS
+                store.apply_watch_ends(watched, agy_tasks.TaskEnds(since=since))
+        # Notices (how a watch ended, a dismissal) ride along here only: Stop would start a turn for them.
+        notices = store.drain_notices(conversation_id=conversation_id, pane_id=pane_id)
+        steps: list[dict[str, object]] = [{"userMessage": ans.text} for ans in answers]
+        steps.extend({"systemMessage": {"systemMessage": notice.text}} for notice in notices)
+        if not steps:
             return {}
-        return {
-            "injectSteps": [{"userMessage": ans.text} for ans in answers],
-        }
+        return {"injectSteps": steps}
 
     if event == "Stop":
         reason_code = store.clean_text(payload.get("terminationReason")) or ""

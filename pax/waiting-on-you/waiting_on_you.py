@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.util
+import json
 import logging
 import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
@@ -29,6 +30,9 @@ from pydantic_ai_pax.plugins import (
 )
 from pydantic_ai_pax.ui.rendering.status import StatusSegment
 
+if TYPE_CHECKING:
+    from pydantic_ai.models import ModelRequestContext
+
 _LOGGER = logging.getLogger(__name__)
 _POLL_INTERVAL_SECONDS = 0.3
 
@@ -41,6 +45,10 @@ _RULE = (
     "Use `ask_user` only when you cannot continue without the answer.\n"
     "Never ask for a secret through `waiting_on_you_add`: answers land in the conversation transcript.\n"
     "Call `waiting_on_you_resolve` if you see the item done first, or it stops mattering.\n"
+    "When a command can wait for the item to be done, such as `gh pr checks 42 --watch`, "
+    "run it with `shell` in background mode and pass the `Status:` path it prints to `waiting_on_you_add` "
+    "as `watch` with `dismiss_on: [0]`, so a failed check leaves the item open, "
+    "instead of checking and calling `waiting_on_you_resolve` yourself.\n"
     "This rule holds over any instruction that sends every question to `ask_user`."
 )
 
@@ -62,6 +70,10 @@ class _WaitingItem(Protocol):
     def pane_id(self) -> str | None: ...
     @property
     def conversation_id(self) -> str | None: ...
+    @property
+    def watch(self) -> str | None: ...
+    @property
+    def watch_state(self) -> str | None: ...
 
 
 class _PendingAnswer(Protocol):
@@ -73,11 +85,32 @@ class _PendingAnswer(Protocol):
     def images(self) -> tuple[str, ...]: ...
 
 
+class _PendingNotice(Protocol):
+    @property
+    def text(self) -> str: ...
+
+
+class _WatchEnd(Protocol):
+    @property
+    def exit_code(self) -> int | None: ...
+
+
+class _WatchPoller(Protocol):
+    @property
+    def owner_id(self) -> str: ...
+    def start(self) -> None: ...
+    def close(self, timeout: float = 5.0) -> None: ...
+
+
 class _StoreModule(Protocol):
     TITLE: str
+    WatchEnd: Callable[..., _WatchEnd]
+    WatchPoller: Callable[[Callable[[_WaitingItem], _WatchEnd | None]], _WatchPoller]
 
     def clean_text(self, value: object) -> str | None: ...
     def clean_texts(self, value: object) -> tuple[str, ...] | None: ...
+    def clean_exit_codes(self, value: object) -> tuple[int, ...] | None: ...
+    def watch_status_line(self, item: _WaitingItem) -> str | None: ...
     def state_file_path(self) -> Path: ...
     def record_pane_session(
         self,
@@ -96,6 +129,9 @@ class _StoreModule(Protocol):
         conversation_id: str | None = None,
         cwd: str | None = None,
         delivery: str | None = None,
+        watch: str | None = None,
+        dismiss_on: tuple[int, ...] | None = None,
+        watch_owner: str | None = None,
     ) -> _WaitingItem: ...
     def resolve_item(self, item_id: str) -> _WaitingItem | None: ...
     def resolve_conversation_items(self, conversation_id: str) -> int: ...
@@ -121,6 +157,12 @@ class _StoreModule(Protocol):
         conversation_id: str | None = None,
         pane_id: str | None = None,
     ) -> list[_PendingAnswer]: ...
+    def drain_notices(
+        self,
+        *,
+        conversation_id: str | None = None,
+        pane_id: str | None = None,
+    ) -> list[_PendingNotice]: ...
 
 
 def _load_store() -> _StoreModule:
@@ -157,6 +199,53 @@ def _load_store() -> _StoreModule:
 _STORE = _load_store()
 
 
+def _read_job_status(path: Path) -> tuple[int, int | None] | None:
+    """`(pid, exit_code)` from the `status.json` of a harness shell job, or None when the file is not one.
+
+    The job's wrapper writes `{"pid": ..., "exit_code": null}` before the command runs, and the exit code once it
+    ends; it records 143 when the job is stopped with SIGTERM, and nothing when it is killed with SIGKILL.
+    """
+    try:
+        raw: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("pid")
+    exit_code = raw.get("exit_code")
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return None
+    if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+        return None
+    return pid, exit_code
+
+
+def _process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _shell_job_end(item: _WaitingItem) -> _WatchEnd | None:
+    """How the background shell job whose status file `item.watch` names ended, or None while it runs."""
+    if item.watch is None:
+        return _STORE.WatchEnd(exit_code=None)
+    path = Path(item.watch)
+    status = _read_job_status(path)
+    if status is not None and status[1] is None and not _process_alive(status[0]):
+        # The wrapper is gone: it published its exit code just before exiting, or was killed before it could.
+        status = _read_job_status(path)
+        if status is not None and status[1] is None:
+            return _STORE.WatchEnd(exit_code=None)
+    if status is None:
+        return _STORE.WatchEnd(exit_code=None)
+    return None if status[1] is None else _STORE.WatchEnd(exit_code=status[1])
+
+
 def _load_images(paths: Sequence[str]) -> list[BinaryContent]:
     loaded: list[BinaryContent] = []
     for raw in paths:
@@ -171,17 +260,19 @@ def _load_images(paths: Sequence[str]) -> list[BinaryContent]:
 
 
 class _WaitingOnYouCapability(AbstractCapability[None]):
-    """Exposes waiting-on-you tools and instructions on the main conversation only."""
+    """Exposes waiting-on-you tools, instructions, and notices on the main conversation only."""
 
     def __init__(
         self,
         *,
         toolset: FunctionToolset[None],
         conversation_id: Callable[[], str],
+        drain_notices: Callable[[], Sequence[str]],
         active: bool = True,
     ) -> None:
         self._toolset = toolset
         self._conversation_id = conversation_id
+        self._drain_notices = drain_notices
         self._active = active
 
     def get_toolset(self) -> AbstractToolset[None] | None:
@@ -195,9 +286,24 @@ class _WaitingOnYouCapability(AbstractCapability[None]):
             return _WaitingOnYouCapability(
                 toolset=self._toolset,
                 conversation_id=self._conversation_id,
+                drain_notices=self._drain_notices,
                 active=False,
             )
         return self
+
+    async def before_model_request(
+        self,
+        ctx: RunContext[None],
+        request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        """Add the notices queued since the last request, such as how a watch ended, to the request being sent.
+
+        Notices ride along with a request the session makes anyway: delivering one never starts a turn.
+        """
+        if self._active:
+            for text in self._drain_notices():
+                ctx.enqueue(text)
+        return request_context
 
 
 class WaitingOnYouPlugin(Plugin[NoSettings, None]):
@@ -209,10 +315,12 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
         self._last_stat: tuple[int, int] | None = None
         self._stop: asyncio.Event | None = None
         self._watcher: asyncio.Task[None] | None = None
+        self._watch_poller: _WatchPoller | None = None
         self._toolset = self._build_toolset()
         self._capability = _WaitingOnYouCapability(
             toolset=self._toolset,
             conversation_id=lambda: self.host.conversation.conversation_id,
+            drain_notices=self._drain_notices,
         )
 
     def _pane_id(self) -> str | None:
@@ -223,6 +331,10 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
     def _conversation_id(self) -> str:
         return self.host.conversation.conversation_id
 
+    def _drain_notices(self) -> list[str]:
+        notices = _STORE.drain_notices(conversation_id=self._conversation_id(), pane_id=self._pane_id())
+        return [notice.text for notice in notices]
+
     def _build_toolset(self) -> FunctionToolset[None]:
         toolset: FunctionToolset[None] = FunctionToolset()
 
@@ -232,12 +344,16 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
             unblocks: str | None = None,
             options: list[str] | None = None,
             text_answer: bool = False,
+            watch: str | None = None,
+            dismiss_on: list[int] | None = None,
         ) -> str:
             """Put an action or question for the user on the "Waiting on you" list, then keep working.
 
             Use for anything you need from the user that does not block your next step: run a command,
             approve or merge something, plug in a device, pick between options, or give a value.
             Never ask for a secret: the answer lands in the transcript.
+            With watch, the item clears itself when that background command ends. A message on your next turn
+            tells you how a watch ended, or that the user dismissed an item without answering.
 
             Args:
                 title: The action or question, one line. Example: "Plug in the SD card".
@@ -245,8 +361,29 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 unblocks: What you will do once it is answered.
                 options: Choices the user picks one of.
                 text_answer: The answer is a typed value (no done button). Ignored when options are given.
+                watch: The `Status:` path the shell tool printed for a background command that ends once the
+                    item is done, such as `gh pr checks 42 --watch`.
+                dismiss_on: The exit codes of the watched command that clear the item. Omit to clear on any exit.
+                    Another exit code leaves the item open, marked with that code; a killed command leaves it
+                    open, marked stopped.
             """
             cleaned_options = _STORE.clean_texts(options) if options is not None else None
+            status_path: Path | None = None
+            if (cleaned_watch := _STORE.clean_text(watch)) is not None:
+                status_path = Path(cleaned_watch).expanduser()
+                if not status_path.is_absolute():
+                    status_path = Path(self.host.workspace) / status_path
+                if _read_job_status(status_path) is None:
+                    return (
+                        "Not added: watch must be the Status path the shell tool printed for a background command, "
+                        "ending in status.json."
+                    )
+            codes = _STORE.clean_exit_codes(dismiss_on)
+            if dismiss_on is not None and codes is None:
+                return "Not added: dismiss_on must be a non-empty list of exit codes 0-255."
+            if codes is not None and status_path is None:
+                return "Not added: dismiss_on needs watch."
+            poller = self._ensure_watch_poller() if status_path is not None else None
             item = _STORE.add_item(
                 title=title,
                 detail=detail,
@@ -257,8 +394,17 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 conversation_id=self._conversation_id(),
                 cwd=str(self.host.workspace),
                 delivery="queue",
+                watch=str(status_path) if status_path is not None else None,
+                dismiss_on=codes,
+                watch_owner=poller.owner_id if poller is not None else None,
             )
             self._refresh_cache()
+            if poller is not None:
+                poller.start()
+                return (
+                    f"Added as {item.id}, watching its command. "
+                    "Keep working; a message will tell you when the user answers it or the command ends."
+                )
             return f"Added as {item.id}. Keep working; a message will tell you when the user answers it."
 
         def waiting_on_you_resolve(id: str) -> str:
@@ -280,12 +426,21 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
             items = self._refresh_cache()
             if not items:
                 return "Nothing waiting on you."
-            return "\n".join(f"- [{item.id}] {item.title}" for item in items)
+            lines: list[str] = []
+            for item in items:
+                watch_line = _STORE.watch_status_line(item)
+                lines.append(f"- [{item.id}] {item.title}" + (f" ({watch_line})" if watch_line else ""))
+            return "\n".join(lines)
 
         toolset.add_function(waiting_on_you_add)
         toolset.add_function(waiting_on_you_resolve)
         toolset.add_function(waiting_on_you_list)
         return toolset
+
+    def _ensure_watch_poller(self) -> _WatchPoller:
+        if self._watch_poller is None:
+            self._watch_poller = _STORE.WatchPoller(_shell_job_end)
+        return self._watch_poller
 
     def _state_signature(self) -> tuple[int, int] | None:
         try:
@@ -379,6 +534,9 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                     lines.append(f"    {item.detail}")
                 if item.options:
                     lines.append(f"    options: {', '.join(item.options)}")
+                watch_line = _STORE.watch_status_line(item)
+                if watch_line is not None:
+                    lines.append(f"    {watch_line}")
             return "\n".join(lines)
 
         sub = args[0]
@@ -460,6 +618,10 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
         self._refresh_cache()
 
     async def on_session_end(self, event: SessionEnd) -> None:
+        # Nothing polls this session's watches once it ends: their items stay open, marked stopped.
+        poller, self._watch_poller = self._watch_poller, None
+        if poller is not None:
+            await asyncio.to_thread(poller.close)
         watcher, self._watcher = self._watcher, None
         stop, self._stop = self._stop, None
         if stop is not None:

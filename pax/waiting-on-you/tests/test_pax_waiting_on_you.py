@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -216,9 +219,21 @@ from pydantic_ai_pax.plugins import (  # noqa: E402
 )
 
 if HAS_REAL_PAX:
-    from pydantic_ai import RunContext
-    from pydantic_ai.messages import BinaryContent
+    from pydantic_ai import Agent, RunContext
+    from pydantic_ai.capabilities import LocalWorkspace, WrapperCapability
+    from pydantic_ai.messages import (
+        BinaryContent,
+        ModelMessage,
+        ModelRequest,
+        ModelResponse,
+        TextPart,
+        ToolCallPart,
+        ToolReturnPart,
+        UserPromptPart,
+    )
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
     from pydantic_ai.models.test import TestModel
+    from pydantic_ai_harness import Shell
     from pydantic_ai.usage import RunUsage
     from pydantic_ai_pax.plugins import load_plugin
     from rich.console import Console
@@ -237,8 +252,13 @@ class PaxWaitingOnYouTest(unittest.TestCase):
         os.environ["WAITING_ON_YOU_STATE_FILE"] = str(self.state_file)
         os.environ["WAITING_ON_YOU_SKIP_HERDR"] = "1"
         os.environ["HERDR_PANE_ID"] = "w1:p5"
+        os.environ["PYDANTIC_AI_NO_BANNER"] = "1"
+        self.plugins: list[waiting_on_you.WaitingOnYouPlugin] = []
 
     def tearDown(self) -> None:
+        for plugin in self.plugins:
+            if plugin._watch_poller is not None:
+                plugin._watch_poller.close()
         os.environ.clear()
         os.environ.update(self.old_env)
         self.tmpdir.cleanup()
@@ -431,6 +451,164 @@ class PaxWaitingOnYouTest(unittest.TestCase):
 
         asyncio.run(_exercise())
 
+    def _plugin(self, **host_kwargs: object) -> tuple[waiting_on_you.WaitingOnYouPlugin, list[tuple[str, list[BinaryContent]]]]:
+        host, received = self._make_host(**host_kwargs)  # type: ignore[arg-type]
+        plugin = waiting_on_you.WaitingOnYouPlugin.from_host(host)
+        self.plugins.append(plugin)
+        return plugin, received
+
+    def _tool(self, plugin: waiting_on_you.WaitingOnYouPlugin, name: str) -> Callable[..., str]:
+        toolset = plugin.get_capabilities()[0].get_toolset()
+        assert toolset is not None
+        tool = toolset.tools[name]
+        return tool.function if HAS_REAL_PAX else tool
+
+    def _wait_for(self, condition: Callable[[], bool], timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() > deadline:
+                self.fail("condition not met in time")
+            time.sleep(0.05)
+
+    async def _enqueued_by_next_request(self, cap: object, conversation_id: str) -> list[str]:
+        """What the capability adds to the next model request of a run in `conversation_id`."""
+
+        class _Ctx:
+            def __init__(self) -> None:
+                self.conversation_id = conversation_id
+                self.enqueued: list[str] = []
+
+            def enqueue(self, *content: str) -> None:
+                self.enqueued.extend(content)
+
+        ctx = _Ctx()
+        run_cap = await cap.for_run(ctx)  # type: ignore[attr-defined]
+        marker = object()
+        self.assertIs(await run_cap.before_model_request(ctx, marker), marker)
+        return ctx.enqueued
+
+    def _status_file(self, job: str, pid: int, exit_code: int | None) -> Path:
+        """Write a status file the way the harness shell's job wrapper does."""
+        path = self.tmp / ".pydantic-ai-harness" / "shell" / job / "status.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pid": pid, "exit_code": exit_code}), encoding="utf-8")
+        return path
+
+    def _dead_pid(self) -> int:
+        process = subprocess.Popen(["true"])
+        process.wait()
+        return process.pid
+
+    def _poll(self, plugin: waiting_on_you.WaitingOnYouPlugin) -> None:
+        assert plugin._watch_poller is not None
+        plugin._watch_poller.poll()  # type: ignore[attr-defined]
+
+    def test_watch_clears_item_and_the_notice_rides_the_next_request(self) -> None:
+        plugin, received = self._plugin()
+        add_fn = self._tool(plugin, "waiting_on_you_add")
+        status = self._status_file("merge", os.getpid(), None)
+        for bad in (
+            {"watch": "gh pr checks 42 --watch"},
+            {"watch": str(self.tmp / "missing" / "status.json")},
+            {"watch": str(status), "dismiss_on": [300]},
+            {"dismiss_on": [0]},
+        ):
+            self.assertIn("Not added", add_fn(title="X", **bad), bad)
+
+        added = add_fn(title="Merge PR", watch=str(status), dismiss_on=[0])
+        self.assertIn("watching its command", added)
+        item_id = added.split("Added as ")[1].split(",")[0]
+        self._poll(plugin)
+        self.assertEqual([i.id for i in store.list_items(conversation_id="pax-conv-1")], [item_id])
+
+        status.write_text(json.dumps({"pid": os.getpid(), "exit_code": 0}), encoding="utf-8")
+        self._poll(plugin)
+        self.assertEqual(store.list_items(conversation_id="pax-conv-1"), [])
+
+        # Nothing goes through send_input, which would start a turn.
+        plugin._sync_from_disk(force=True)
+        self.assertEqual(received, [])
+        cap = plugin.get_capabilities()[0]
+        notice = f'Watch exited with code 0; the item left the "Waiting on you" pane: Merge PR [{item_id}]'
+        if HAS_REAL_PAX:
+
+            async def _run() -> list[str]:
+                # Pax's loader wraps each plugin capability (PluginGuard is a WrapperCapability).
+                agent = Agent(TestModel(call_tools=[]), capabilities=[WrapperCapability(cap)])
+                result = await agent.run("next prompt", conversation_id="pax-conv-1")
+                return [
+                    part.content
+                    for message in result.all_messages()
+                    if isinstance(message, ModelRequest)
+                    for part in message.parts
+                    if isinstance(part, UserPromptPart) and isinstance(part.content, str)
+                ]
+
+            self.assertIn(notice, asyncio.run(_run()))
+        else:
+            self.assertEqual(asyncio.run(self._enqueued_by_next_request(cap, "pax-conv-1")), [notice])
+        self.assertEqual(asyncio.run(self._enqueued_by_next_request(cap, "pax-conv-1")), [])
+
+    @unittest.skipUnless(HAS_REAL_PAX, "needs the harness shell")
+    def test_watch_binds_to_a_real_background_shell_command(self) -> None:
+        def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            if any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+                return ModelResponse(parts=[TextPart("started")])
+            return ModelResponse(parts=[ToolCallPart("shell", {"command": "sleep 0.5; exit 3", "mode": "background"})])
+
+        async def _start() -> str:
+            agent = Agent(FunctionModel(model), capabilities=[LocalWorkspace(self.tmp), Shell(tools=["shell"])])
+            result = await agent.run("start it")
+            returned = next(
+                part.content
+                for message in result.all_messages()
+                for part in getattr(message, "parts", [])
+                if isinstance(part, ToolReturnPart)
+            )
+            return next(line[len("Status: ") :] for line in str(returned).splitlines() if line.startswith("Status: "))
+
+        status_path = asyncio.run(_start())
+        plugin, _ = self._plugin()
+        added = self._tool(plugin, "waiting_on_you_add")(title="Checks", watch=status_path, dismiss_on=[0])
+        item_id = added.split("Added as ")[1].split(",")[0]
+        self._wait_for(
+            lambda: [(i.id, i.watch_state, i.watch_exit_code) for i in store.list_items(conversation_id="pax-conv-1")]
+            == [(item_id, "exited", 3)]
+        )
+
+    def test_sub_agent_requests_leave_notices_for_the_main_conversation(self) -> None:
+        plugin, _ = self._plugin()
+        item = store.add_item(title="Dismissed", pane_id="w1:p5", conversation_id="pax-conv-1", delivery="queue")
+        store.dismiss_item(item.id)
+        cap = plugin.get_capabilities()[0]
+        self.assertEqual(asyncio.run(self._enqueued_by_next_request(cap, "sub-conv")), [])
+        self.assertEqual(
+            asyncio.run(self._enqueued_by_next_request(cap, "pax-conv-1")),
+            [f'The user dismissed without answering on the "Waiting on you" pane: Dismissed [{item.id}]'],
+        )
+
+    def test_unlisted_exit_stays_killed_or_session_end_stops(self) -> None:
+        plugin, _ = self._plugin()
+        add_fn = self._tool(plugin, "waiting_on_you_add")
+        cmd = plugin.get_commands()[0]
+
+        def add(title: str, status: Path, **kwargs: object) -> str:
+            return add_fn(title=title, watch=str(status), **kwargs).split("Added as ")[1].split(",")[0]
+
+        exited = add("Approve passkey", self._status_file("a", os.getpid(), 3), dismiss_on=[0, 2])
+        killed = add("Killed job", self._status_file("b", self._dead_pid(), None))
+        terminated = add("Terminated job", self._status_file("c", os.getpid(), 143))
+        running = add("Long job", self._status_file("d", os.getpid(), None))
+        self.assertIn("clears itself when its watch ends", cmd.handler(["list"]))
+        self._poll(plugin)
+        self.assertIn("watch exited 3", cmd.handler(["list"]))
+
+        asyncio.run(plugin.on_session_end(SessionEnd(reason="exit")))
+        states = {i.id: i.watch_state for i in store.list_items(conversation_id="pax-conv-1")}
+        self.assertEqual(
+            states, {exited: "exited", killed: "stopped", terminated: "stopped", running: "stopped"}
+        )
+        self.assertIn("watch stopped", cmd.handler(["list"]))
 
 if __name__ == "__main__":
     unittest.main()

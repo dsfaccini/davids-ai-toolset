@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agy_tasks  # noqa: E402
 import store  # noqa: E402
 
 PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO: dict[str, str] = {"name": "waiting-on-you", "version": "0.1.0"}
+SERVER_INFO: dict[str, str] = {"name": "waiting-on-you", "version": "0.2.0"}
 
 TOOLS: list[dict[str, object]] = [
     {
@@ -26,7 +28,10 @@ TOOLS: list[dict[str, object]] = [
             "Each option is a button. Without options or textAnswer, the item has a done action. "
             "Every item also accepts a note. A user message tells you when the user answers. "
             "Never ask for a secret this way: the answer lands in the transcript. "
-            "Call resolve if you see the item done first, or it stops mattering."
+            "Call resolve if you see the item done first, or it stops mattering. "
+            "With watch, the item clears itself when that background task ends. "
+            "A system message on your next turn tells you how a watch ended, "
+            "or that the user dismissed an item without answering."
         ),
         "inputSchema": {
             "type": "object",
@@ -51,6 +56,22 @@ TOOLS: list[dict[str, object]] = [
                 "textAnswer": {
                     "type": "boolean",
                     "description": "The answer is a typed value: no done button. Ignored when options are given.",
+                },
+                "watch": {
+                    "type": "string",
+                    "description": (
+                        "The task id run_command returned for a background command that ends once the item is "
+                        "done, such as `gh pr checks 42 --watch`: `<conversation id>/task-N`."
+                    ),
+                },
+                "dismissOn": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "description": (
+                        "The exit codes of the watched command that clear the item. Omit to clear on any exit. "
+                        "Another exit code leaves the item open, marked with that code; "
+                        "a canceled task leaves it open, marked stopped."
+                    ),
                 },
             },
             "required": ["title"],
@@ -81,6 +102,24 @@ TOOLS: list[dict[str, object]] = [
 ]
 
 
+_WATCH_POLLER: store.WatchPoller | None = None
+
+
+def _watch_poller() -> store.WatchPoller:
+    global _WATCH_POLLER
+    if _WATCH_POLLER is None:
+        _WATCH_POLLER = store.WatchPoller(agy_tasks.TaskEnds())
+    return _WATCH_POLLER
+
+
+def close_watch_poller() -> None:
+    """Stop polling this server's watches: those still running read as stopped, since the session is ending."""
+    global _WATCH_POLLER
+    poller, _WATCH_POLLER = _WATCH_POLLER, None
+    if poller is not None:
+        poller.close()
+
+
 def _text_result(text: str, *, is_error: bool = False) -> dict[str, object]:
     result: dict[str, object] = {"content": [{"type": "text", "text": text}]}
     if is_error:
@@ -95,15 +134,38 @@ def handle_tool_call(name: str, arguments: dict[str, object]) -> dict[str, objec
             return _text_result("title is required", is_error=True)
         options = store.clean_texts(arguments.get("options"))
         text_answer = options is None and arguments.get("textAnswer") is True
+        watch = store.clean_text(arguments.get("watch"))
+        if watch is not None and not agy_tasks.TASK_ID.fullmatch(watch):
+            return _text_result(
+                "watch must be the task id run_command returned for a background command, "
+                "such as <conversation id>/task-12",
+                is_error=True,
+            )
+        raw_codes = arguments.get("dismissOn")
+        dismiss_on = store.clean_exit_codes(raw_codes)
+        if raw_codes is not None and dismiss_on is None:
+            return _text_result("dismissOn must be a non-empty list of exit codes 0-255", is_error=True)
+        if dismiss_on is not None and watch is None:
+            return _text_result("dismissOn needs watch", is_error=True)
+        poller = _watch_poller() if watch is not None else None
         item = store.add_item(
             title=title,
             detail=store.clean_text(arguments.get("detail")),
             unblocks=store.clean_text(arguments.get("unblocks")),
             options=options,
             text_answer=text_answer,
+            watch=watch,
+            dismiss_on=dismiss_on,
+            watch_owner=poller.owner_id if poller is not None else None,
         )
+        if poller is None:
+            return _text_result(
+                f"Added as {item.id}. Keep working; a message will tell you when the user answers it."
+            )
+        poller.start()
         return _text_result(
-            f"Added as {item.id}. Keep working; a message will tell you when the user answers it."
+            f"Added as {item.id}, watching {watch}. "
+            "Keep working; a message will tell you when the user answers it or the task ends."
         )
 
     if name == "resolve":
@@ -125,7 +187,10 @@ def handle_tool_call(name: str, arguments: dict[str, object]) -> dict[str, objec
         )
         if not items:
             return _text_result("Nothing waiting on you.")
-        lines = [f"- [{item.id}] {item.title}" for item in items]
+        lines: list[str] = []
+        for item in items:
+            watch_line = store.watch_status_line(item)
+            lines.append(f"- [{item.id}] {item.title}" + (f" ({watch_line})" if watch_line else ""))
         return _text_result("\n".join(lines))
 
     return _text_result(f"unknown tool: {name}", is_error=True)
@@ -233,14 +298,23 @@ def _write_message(payload: dict[str, object], framing: str) -> None:
     out.flush()
 
 
+def _exit_on_signal(_signum: int, _frame: object) -> None:
+    raise SystemExit(0)
+
+
 def main() -> int:
-    while True:
-        message, framing = _read_message()
-        if message is None:
-            return 0
-        response = handle_request(message)
-        if response is not None:
-            _write_message(response, framing)
+    signal.signal(signal.SIGTERM, _exit_on_signal)
+    signal.signal(signal.SIGHUP, _exit_on_signal)
+    try:
+        while True:
+            message, framing = _read_message()
+            if message is None:
+                return 0
+            response = handle_request(message)
+            if response is not None:
+                _write_message(response, framing)
+    finally:
+        close_watch_poller()
 
 
 if __name__ == "__main__":

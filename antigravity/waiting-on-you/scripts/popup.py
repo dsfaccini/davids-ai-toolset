@@ -168,6 +168,24 @@ def _prompt_line(
         stdscr.timeout(500)
 
 
+def _confirm(stdscr: curses.window, question: str) -> bool:
+    """Ask a y/n question on the bottom line; any key but y answers no."""
+    stdscr.timeout(-1)
+    try:
+        while True:
+            height, width = stdscr.getmaxyx()
+            stdscr.move(height - 1, 0)
+            stdscr.clrtoeol()
+            stdscr.addnstr(height - 1, 0, f"{question} (y/n)", max(1, width - 1), curses.A_BOLD)
+            stdscr.refresh()
+            key = stdscr.getch()
+            if key in (-1, curses.KEY_RESIZE):
+                continue
+            return key in (ord("y"), ord("Y"))
+    finally:
+        stdscr.timeout(500)
+
+
 def _draw_tui(
     stdscr: curses.window,
     items: list[store.WaitingItem],
@@ -258,6 +276,10 @@ def _draw_tui(
     if current.unblocks is not None and y < max_body_y:
         y += 1
         put_wrapped(f"unblocks: {current.unblocks}", curses.A_DIM)
+    watch_line = store.watch_status_line(current)
+    if watch_line is not None and y < max_body_y:
+        y += 1
+        put_wrapped(watch_line, curses.A_DIM)
 
     if y < max_body_y:
         y += 1
@@ -373,10 +395,13 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             continue
 
         if key == ord("d"):
-            store.resolve_item(current.id)
+            if not _confirm(stdscr, f"Dismiss [{current.id}] without answering?"):
+                flash = f"Kept [{current.id}]."
+                continue
+            dismissed = store.dismiss_item(current.id)
             notes.pop(current.id, None)
             images.pop(current.id, None)
-            flash = f"Dismissed [{current.id}]."
+            flash = f"Dismissed [{current.id}]." if dismissed is not None else f"[{current.id}] is already gone."
             continue
 
         if key == ord("n"):
@@ -520,6 +545,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"    {item.detail}")
             if item.options:
                 print(f"    options: {', '.join(item.options)}")
+            watch_line = store.watch_status_line(item)
+            if watch_line is not None:
+                print(f"    {watch_line}")
         return 0
 
     if args.cmd == "answer":

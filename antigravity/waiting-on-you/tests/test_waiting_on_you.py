@@ -10,8 +10,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import uuid
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +22,7 @@ PLUGIN_DIR = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PLUGIN_DIR / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import agy_tasks  # noqa: E402
 import hook  # noqa: E402
 import mcp_server  # noqa: E402
 import popup  # noqa: E402
@@ -35,6 +39,7 @@ class _FakeWindow:
         self._events = list(events)
         self._wch_events = list(wch_events or [])
         self.getch_calls = 0
+        self.texts: list[str] = []
 
     def timeout(self, _delay: int) -> None:
         pass
@@ -57,8 +62,8 @@ class _FakeWindow:
     def attroff(self, _attr: int) -> None:
         pass
 
-    def addnstr(self, _y: int, _x: int, _text: str, _n: int, _attr: int = 0) -> None:
-        pass
+    def addnstr(self, _y: int, _x: int, text: str, _n: int, _attr: int = 0) -> None:
+        self.texts.append(text)
 
     def refresh(self) -> None:
         pass
@@ -86,8 +91,14 @@ class WaitingOnYouTest(unittest.TestCase):
         os.environ["WAITING_ON_YOU_SKIP_HERDR"] = "1"
         os.environ["HERDR_PANE_ID"] = "w1:p1"
         os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        self.brain = self.tmp / "brain"
+        os.environ["WAITING_ON_YOU_AGY_BRAIN_DIR"] = str(self.brain)
+        self.pollers: list[store.WatchPoller] = []
 
     def tearDown(self) -> None:
+        for poller in self.pollers:
+            poller.close()
+        mcp_server.close_watch_poller()
         os.environ.clear()
         os.environ.update(self.old_env)
         self.tmpdir.cleanup()
@@ -396,10 +407,25 @@ class WaitingOnYouTest(unittest.TestCase):
             store.resolve_item(item2.id)
             return -1
 
-        win = self._run_fake_tui([ord("d"), resolve_second])
-        self.assertEqual(win.getch_calls, 2)
+        win = self._run_fake_tui([ord("d"), ord("y"), resolve_second])
+        self.assertEqual(win.getch_calls, 3)
         self.assertEqual(store.list_items(all_panes=True), [])
         self.assertIsNone(store.resolve_item(item1.id))
+        # The dismissal waits for the agent's next turn as a notice; it sends no answer, so it starts no turn.
+        self.assertEqual(store.drain_pending_answers(conversation_id="conv-tui"), [])
+        notices = store.drain_notices(conversation_id="conv-tui")
+        self.assertEqual(
+            [n.text for n in notices],
+            [f'The user dismissed without answering on the "Waiting on you" pane: First item [{item1.id}]'],
+        )
+
+    def test_tui_dismiss_asks_first_and_any_other_key_keeps_the_item(self) -> None:
+        item = store.add_item(title="Keep me", conversation_id="conv-tui")
+        win = self._run_fake_tui([ord("d"), ord("n"), ord("d"), 27, ord("q")])
+        self.assertEqual(win.getch_calls, 5)
+        self.assertIn(f"Dismiss [{item.id}] without answering? (y/n)", win.texts)
+        self.assertEqual([i.id for i in store.list_items(all_panes=True)], [item.id])
+        self.assertEqual(store.drain_notices(conversation_id="conv-tui"), [])
 
     def test_tui_stays_open_when_started_empty_and_on_scope_toggle(self) -> None:
         # Item lives in a different pane; current pane w1:p1 starts empty.
@@ -489,6 +515,358 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertEqual(pending[0].images, (str(img),))
         logged = log_file.read_text(encoding="utf-8").splitlines()
         self.assertFalse(any(line.startswith("agent prompt") for line in logged))
+
+    CONV = "00000000-0000-4000-8000-000000000001"
+
+    def _poller(self) -> store.WatchPoller:
+        poller = store.WatchPoller(agy_tasks.TaskEnds())
+        self.pollers.append(poller)
+        return poller
+
+    def _wait_for(self, condition: Callable[[], bool], timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() > deadline:
+                self.fail("condition not met in time")
+            time.sleep(0.05)
+
+    def _message(self, conversation: str, sender: str, content: str, *, timestamp: str | None = None) -> None:
+        """Store a message the way Antigravity does under brain/<conversation>/.system_generated/messages."""
+        messages = self.brain / conversation / ".system_generated" / "messages"
+        messages.mkdir(parents=True, exist_ok=True)
+        message_id = str(uuid.uuid4())
+        stamp = timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f000Z")
+        payload = {
+            "id": message_id,
+            "recipient": conversation,
+            "sender": sender,
+            "priority": "MESSAGE_PRIORITY_HIGH",
+            "timestamp": stamp,
+            "content": content,
+        }
+        (messages / f"{message_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def _finished(self, task_id: str, code: int, *, truncated: bool = False) -> None:
+        summary = f"Duration: 25s\nCommand exited with code {code}.\n\nCommand output:\nCommand exited with code 0.\r\n"
+        if truncated:
+            summary = (
+                "The tool's output was truncated due to being too long. You can find the full output in a file.\n\n"
+                "Here is a preview with the middle of the output truncated:\n" + summary
+            )
+        self._message(task_id.split("/")[0], task_id, f'Task id "{task_id}" finished with result:\n{summary}')
+
+    def _watched(self, poller: store.WatchPoller, title: str, task: str, codes: tuple[int, ...] | None = None):
+        return store.add_item(
+            title=title,
+            conversation_id=self.CONV,
+            watch=f"{self.CONV}/{task}",
+            dismiss_on=codes,
+            watch_owner=poller.owner_id,
+        )
+
+    def _item(self, item_id: str) -> store.WaitingItem | None:
+        return next((i for i in store.list_items(all_panes=True) if i.id == item_id), None)
+
+    def test_watched_task_end_clears_or_marks_the_item(self) -> None:
+        poller = self._poller()
+        listed = self._watched(poller, "Merge PR", "task-1", (0,))
+        unlisted = self._watched(poller, "Approve passkey", "task-2", (0, 2))
+        any_exit = self._watched(poller, "Wait for deploy", "task-3")
+        running = self._watched(poller, "Still running", "task-4")
+        answered = self._watched(poller, "Answered first", "task-5")
+        store.answer_item(answered.id)
+        store.drain_pending_answers(conversation_id=self.CONV)
+
+        self._finished(f"{self.CONV}/task-1", 0)
+        self._finished(f"{self.CONV}/task-2", 3, truncated=True)
+        self._finished(f"{self.CONV}/task-3", 5)
+        self._finished(f"{self.CONV}/task-5", 0)
+        self._message(self.CONV, f"{self.CONV}/task-4", "Background command is still running after 600s: sleep 900")
+        poller.poll()
+
+        self.assertIsNone(self._item(listed.id))
+        self.assertIsNone(self._item(any_exit.id))
+        kept = self._item(unlisted.id)
+        assert kept is not None
+        self.assertEqual((kept.watch_state, kept.watch_exit_code), (store.WATCH_EXITED, 3))
+        self.assertEqual(store.watch_status_line(kept), "watch exited 3")
+        still = self._item(running.id)
+        assert still is not None
+        self.assertEqual(still.watch_state, store.WATCH_RUNNING)
+
+        # Nothing is sent on the user's behalf; the agent learns each outcome on its next turn.
+        self.assertEqual(store.drain_pending_answers(conversation_id=self.CONV), [])
+        self.assertEqual(
+            sorted(n.text for n in store.drain_notices(conversation_id=self.CONV)),
+            sorted(
+                [
+                    f'Watch exited with code 0; the item left the "Waiting on you" pane: Merge PR [{listed.id}]',
+                    f'Watch exited with code 3; the item stays on the "Waiting on you" pane: Approve passkey [{unlisted.id}]',
+                    f'Watch exited with code 5; the item left the "Waiting on you" pane: Wait for deploy [{any_exit.id}]',
+                ]
+            ),
+        )
+
+    def test_canceled_task_stopped_tasks_and_session_end_mark_the_watch_stopped(self) -> None:
+        poller = self._poller()
+        canceled = self._watched(poller, "Canceled", "task-1")
+        restarted = self._watched(poller, "Restarted", "task-2")
+        ended = self._watched(poller, "Session end", "task-3")
+        self._message(
+            self.CONV,
+            f"{self.CONV}/task-1",
+            f'Task id "{self.CONV}/task-1" was canceled with result:\nTool execution was canceled',
+        )
+        poller.poll()
+        self.assertEqual(self._item(canceled.id).watch_state, store.WATCH_STOPPED)  # type: ignore[union-attr]
+        self.assertEqual(self._item(restarted.id).watch_state, store.WATCH_RUNNING)  # type: ignore[union-attr]
+
+        self._message(
+            self.CONV,
+            "system",
+            "[Notice] All your subagents and background tasks have been stopped due to server restart.",
+        )
+        poller.poll()
+        self.assertEqual(self._item(restarted.id).watch_state, store.WATCH_STOPPED)  # type: ignore[union-attr]
+        self.assertEqual(self._item(ended.id).watch_state, store.WATCH_STOPPED)  # type: ignore[union-attr]
+
+        late = self._watched(poller, "Session end", "task-4")
+        poller.close()
+        self.assertEqual(self._item(late.id).watch_state, store.WATCH_STOPPED)  # type: ignore[union-attr]
+        self.assertEqual(store.watch_status_line(self._item(late.id)), "watch stopped")  # type: ignore[arg-type]
+        self.assertEqual(
+            sorted(n.text for n in store.drain_notices(conversation_id=self.CONV)),
+            sorted(
+                f'Watch stopped before it exited; the item stays on the "Waiting on you" pane: {i.title} [{i.id}]'
+                for i in (canceled, restarted, ended, late)
+            ),
+        )
+
+    def test_watch_status_lines(self) -> None:
+        poller = self._poller()
+        item = self._watched(poller, "Merge PR", "task-1", (0, 8))
+        self.assertEqual(store.watch_status_line(item), "clears itself when its watch exits 0 or 8")
+        self.assertEqual(
+            store.watch_status_line(self._watched(poller, "X", "task-2")), "clears itself when its watch ends"
+        )
+        self.assertIsNone(store.watch_status_line(store.add_item(title="Plain")))
+
+    def test_shell_reported_kill_reads_as_stopped_unless_listed(self) -> None:
+        poller = self._poller()
+        stopped = self._watched(poller, "A", "task-1")
+        listed = self._watched(poller, "B", "task-2", (143,))
+        ended = store.finish_watch(stopped.id, poller.owner_id, 143)
+        assert ended is not None
+        self.assertEqual(ended.watch_state, store.WATCH_STOPPED)
+        store.finish_watch(listed.id, poller.owner_id, 143)
+        self.assertIsNone(self._item(listed.id))
+        # Another poller's late report changes nothing.
+        self.assertIsNone(store.finish_watch(stopped.id, "other-owner", 0))
+
+    def test_watch_poller_crash_reads_as_stopped(self) -> None:
+        ready = self.tmp / "ready"
+        script = (
+            "import sys, time\n"
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+            "import agy_tasks, store\n"
+            "poller = store.WatchPoller(agy_tasks.TaskEnds())\n"
+            f"store.add_item(title='Crash', conversation_id='conv-crash', watch='{self.CONV}/task-9', "
+            "watch_owner=poller.owner_id)\n"
+            f"open({str(ready)!r}, 'w').close()\n"
+            "time.sleep(60)\n"
+        )
+        owner = subprocess.Popen([sys.executable, "-c", script], env=dict(os.environ))
+        try:
+            self._wait_for(ready.is_file)
+            self.assertEqual([i.watch_state for i in store.list_items(conversation_id="conv-crash")], ["running"])
+        finally:
+            owner.kill()
+            owner.wait()
+        self.assertEqual([i.watch_state for i in store.list_items(conversation_id="conv-crash")], ["stopped"])
+        notices = store.drain_notices(conversation_id="conv-crash")
+        self.assertEqual(len(notices), 1)
+        self.assertIn("Watch stopped before it exited", notices[0].text)
+
+    def test_mcp_add_with_watch(self) -> None:
+        listed = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert listed is not None
+        result = listed["result"]
+        assert isinstance(result, dict)
+        add_schema = result["tools"][0]["inputSchema"]["properties"]
+        self.assertIn("watch", add_schema)
+        self.assertIn("dismissOn", add_schema)
+
+        for bad in (
+            {"title": "X", "watch": "gh pr checks 42 --watch"},
+            {"title": "X", "watch": f"{self.CONV}/task-1", "dismissOn": [300]},
+            {"title": "X", "dismissOn": [0]},
+        ):
+            self.assertTrue(mcp_server.handle_tool_call("add", bad).get("isError"), bad)
+        self.assertEqual(store.list_items(all_panes=True), [])
+
+        self._finished(f"{self.CONV}/task-1", 0)
+        added = mcp_server.handle_tool_call("add", {"title": "Merge PR", "watch": f"{self.CONV}/task-1", "dismissOn": [0]})
+        text = added["content"][0]["text"]  # type: ignore[index]
+        self.assertIn(f"watching {self.CONV}/task-1", text)
+        self._wait_for(lambda: store.list_items(all_panes=True) == [])
+
+    def test_mcp_server_exit_stops_its_watches(self) -> None:
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "add", "arguments": {"title": "Long watch", "watch": f"{self.CONV}/task-7"}},
+            },
+        ]
+        subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "mcp_server.py")],
+            input="\n".join(json.dumps(r) for r in requests) + "\n",
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=20,
+            check=True,
+        )
+        items = store.list_items(all_panes=True)
+        self.assertEqual([(i.title, i.watch_state) for i in items], [("Long watch", store.WATCH_STOPPED)])
+
+    def _fake_poller(self, ended: set[str]) -> store.WatchPoller:
+        """A poller whose tasks end with exit code 0 once their watch is in `ended`."""
+        poller = store.WatchPoller(lambda item: store.WatchEnd(exit_code=0) if item.watch in ended else None)
+        self.pollers.append(poller)
+        return poller
+
+    def test_poller_carries_on_after_a_failed_poll(self) -> None:
+        ended: set[str] = set()
+        poller = self._fake_poller(ended)
+        item = store.add_item(title="Flaky disk", conversation_id="c", watch="w", watch_owner=poller.owner_id)
+        real_save = store._save_unlocked
+        failures = [OSError(28, "No space left on device")]
+
+        def flaky_save(path: Path, state: store.StoreState) -> None:
+            if failures:
+                raise failures.pop()
+            real_save(path, state)
+
+        with mock.patch.object(store, "_save_unlocked", flaky_save), self.assertLogs("waiting-on-you", "WARNING"):
+            ended.add("w")
+            poller.start()
+            self._wait_for(lambda: self._item(item.id) is None)
+        self.assertEqual(failures, [])
+
+    def test_poller_thread_stops_when_idle_and_starts_again_on_add(self) -> None:
+        ended: set[str] = set()
+        poller = self._fake_poller(ended)
+        for watch in ("first", "second"):
+            item = store.add_item(title=watch, conversation_id="c", watch=watch, watch_owner=poller.owner_id)
+            poller.start()
+            self.assertIsNotNone(poller._thread)
+            ended.add(watch)
+            self._wait_for(lambda item=item: self._item(item.id) is None and poller._thread is None)
+
+    def test_partly_written_message_is_read_once_complete(self) -> None:
+        task = f"{self.CONV}/task-1"
+        item = store.add_item(title="X", conversation_id=self.CONV, watch=task, watch_owner="o")
+        messages = self.brain / self.CONV / ".system_generated" / "messages"
+        messages.mkdir(parents=True)
+        payload = json.dumps(
+            {"sender": task, "content": f'Task id "{task}" finished with result:\nCommand exited with code 0.\n'}
+        )
+        ends = agy_tasks.TaskEnds()
+        (messages / "m1.json").write_text(payload[: len(payload) // 2], encoding="utf-8")
+        self.assertIsNone(ends(item))
+        (messages / "m1.json").write_text(payload, encoding="utf-8")
+        self.assertEqual(ends(item), store.WatchEnd(exit_code=0))
+
+    def test_pre_invocation_applies_a_task_end_before_the_poller_does(self) -> None:
+        poller = self._poller()  # never started: only the hook can see the end
+        item = self._watched(poller, "Merge PR", "task-1", (0,))
+        self._finished(f"{self.CONV}/task-1", 0)
+        out = hook.handle_hook({"hookEventName": "PreInvocation", "conversationId": self.CONV})
+        self.assertEqual(
+            out,
+            {
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": f'Watch exited with code 0; the item left the "Waiting on you" pane: Merge PR [{item.id}]'
+                        }
+                    }
+                ]
+            },
+        )
+
+    def test_new_poller_sweeps_lock_files_of_dead_pollers(self) -> None:
+        live = self._poller()
+        locks = self.state_file.parent / "watch-owners"
+        stale = locks / "deadbeefdeadbeef.lock"
+        stale.write_text("", encoding="utf-8")
+        newer = self._poller()
+        self.assertFalse(stale.exists())
+        self.assertEqual(
+            sorted(p.name for p in locks.iterdir()), sorted(f"{p.owner_id}.lock" for p in (live, newer))
+        )
+        # Closing sweeps too, for a poller that died after the last one started.
+        stale.write_text("", encoding="utf-8")
+        newer.close()
+        self.pollers.remove(newer)
+        self.assertEqual([p.name for p in locks.iterdir()], [f"{live.owner_id}.lock"])
+
+    def test_pre_invocation_injects_notices_as_system_messages_and_stop_does_not(self) -> None:
+        item = store.add_item(title="Ping me", conversation_id="conv-n")
+        store.dismiss_item(item.id)
+        stop_out = hook.handle_hook(
+            {"hookEventName": "Stop", "conversationId": "conv-n", "terminationReason": "NO_TOOL_CALL"}
+        )
+        self.assertEqual(stop_out, {})
+        pre_out = hook.handle_hook({"hookEventName": "PreInvocation", "conversationId": "conv-n"})
+        self.assertEqual(
+            pre_out,
+            {
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": f'The user dismissed without answering on the "Waiting on you" pane: Ping me [{item.id}]'
+                        }
+                    }
+                ]
+            },
+        )
+        self.assertEqual(hook.handle_hook({"hookEventName": "PreInvocation", "conversationId": "conv-n"}), {})
+
+    def test_tui_and_cli_show_watch_lines_and_cli_resolve_stays_silent(self) -> None:
+        item = store.add_item(
+            title="Approve passkey",
+            conversation_id="conv-tui",
+            watch=f"{self.CONV}/task-3",
+            dismiss_on=(0,),
+            watch_owner=self._poller().owner_id,
+        )
+        win = self._run_fake_tui([ord("q")])
+        self.assertIn("clears itself when its watch exits 0", win.texts)
+
+        listed = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "popup.py"), "list", "--all"],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=10,
+            check=True,
+        )
+        self.assertIn("clears itself when its watch exits 0", listed.stdout)
+
+        resolved = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "popup.py"), "resolve", item.id],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=10,
+            check=True,
+        )
+        self.assertIn(f"Resolved [{item.id}]", resolved.stdout)
+        self.assertEqual(store.drain_notices(conversation_id="conv-tui"), [])
 
 
 if __name__ == "__main__":

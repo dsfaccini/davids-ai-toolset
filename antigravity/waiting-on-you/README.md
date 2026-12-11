@@ -6,7 +6,8 @@ Because `agy` CLI has no native TUI side-pane mod API, this plugin combines:
 
 - **MCP tools (`add`, `resolve`, `list`)** bundled in `mcp_config.json` with a persistent state store (30-day TTL).
 - **Always-on rule** (`rules/AGENTS.md`) instructing the agent to use `waiting-on-you` for non-blocking asks and reserve `ask_question` for blockers.
-- **Lifecycle hooks** (`hooks.json`) delivering queued answers on `Stop` / `PreInvocation` when the agent is mid-turn.
+- **Lifecycle hooks** (`hooks.json`) delivering queued answers on `Stop` / `PreInvocation` when the agent is mid-turn, and notices (how a watch ended, a dismissal) as system messages on `PreInvocation` only, so a notice never starts a turn.
+- **Watched tasks**: `add` takes the id of a background `run_command` task as `watch`, and the item clears itself when that task ends (see [Watches](#watches)).
 - **`/statusline` script** (`scripts/statusline.py`) showing `<N> waiting on you · <title> · prefix+y` beneath the built-in status bar.
 - **Herdr pane TUI & CLI** (`scripts/popup.py`) to inspect and answer open items across the originating pane or all panes, delivering immediately via `herdr agent prompt` when idle or queuing for the `Stop` hook while working, and syncing the `waiting_on_you` pane token to herdr so panes/tabs/workspaces show the peach indicator dot.
 
@@ -41,6 +42,18 @@ type = "pane"
 command = "python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py"
 ```
 
+## Watches
+
+An item can wait on something outside the conversation, such as a PR's checks or a passkey approval. The agent runs a command that ends once the item is done, such as `gh pr checks 42 --watch`, in the background with `run_command`, and passes `add` the task id it gets back (`<conversation id>/task-N`) as `watch`. It can add `dismissOn`, the exit codes that mean done (for a command that waits on an approval and exits 0 approved, 2 still pending, 3 denied, pass `[0]`).
+
+- The task's command exits with a listed code, or with any code when the item lists none: the item leaves the pane, and nothing is sent on your behalf.
+- It exits with another code: the item stays, with a dim `watch exited N` line.
+- The task is canceled or killed, Antigravity stops its background tasks, or the session ends first: the item stays, with a dim `watch stopped` line. The action it asks for is still undone.
+- While the task runs, the item shows a dim line saying it clears itself when its watch ends.
+- The agent learns how each watch ended from a system message on its next turn.
+
+The plugin never runs a command: the agent starts the task with its own `run_command`, so Antigravity's approvals and `PreToolUse` hooks apply. No hook reports a task's end, so the MCP server polls each second, and the `PreInvocation` hook checks before each model call, for the message Antigravity stores when the task ends, under `~/.gemini/antigravity-cli/brain/<conversation id>/.system_generated/messages/`: its `sender` is the task id, and its text reads `Task id "…" finished with result:` with a `Command exited with code N.` line, or `… was canceled with result:`. That text is not a documented format, so a change in it leaves watches running until the session ends. A crashed session's watches read as stopped the next time anything reads the list.
+
 ## TUI keys
 
 - `↑`/`↓` or `j`/`k`: select item
@@ -49,7 +62,7 @@ command = "python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py"
 - `n`: add/edit optional note (or submit text answer); press `Ctrl+V` while typing to attach a clipboard image
 - `Ctrl+V`: attach a clipboard image to the selected item (via `cc-clip paste`, `pngpaste`, `wl-paste`, or `xclip`)
 - `r`: reply with note/image alone
-- `d`: dismiss/resolve without prompting
+- `d`: dismiss without answering, after a `y`/`n` confirmation; the agent learns of it from a system message on its next turn
 - `c`: copy detail to clipboard
 - `a`: toggle focused pane vs all panes
 - `q` / `Esc`: close popup (also closes itself once no items remain in the current view)
@@ -61,6 +74,8 @@ python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py list --all
 python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py answer <id> [--choice "..."] [--note "..."] [--image /path/to/img.png]
 python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py resolve <id>
 ```
+
+`resolve` removes the item without a confirmation and without telling the agent.
 
 ## Test
 
