@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal zero-dependency stdio MCP server for Antigravity waiting-on-you."""
+"""Minimal zero-dependency stdio MCP server for waiting-on-you."""
 
 from __future__ import annotations
 
@@ -16,105 +16,114 @@ import store  # noqa: E402
 PROTOCOL_VERSION = "2025-03-26"
 SERVER_INFO: dict[str, str] = {"name": "waiting-on-you", "version": "0.2.0"}
 
-TOOLS: list[dict[str, object]] = [
-    {
-        "name": "add",
-        "description": (
-            f'Put an action or a question for the user on the "{store.TITLE}" list, then keep working. '
-            "Use it for anything you need from the user that does not block you right now: "
-            "run a command, approve or merge something, plug in a device, pick between options, give a value. "
-            "Chat text scrolls away while you keep working; the statusline and popup keep the item in view until answered. "
-            "Use ask_question instead only when you cannot continue without the answer. "
-            "Each option is a button. Without options or textAnswer, the item has a done action. "
-            "Every item also accepts a note. A user message tells you when the user answers. "
-            "Never ask for a secret this way: the answer lands in the transcript. "
-            "Call resolve if you see the item done first, or it stops mattering. "
-            "With watch, the item clears itself when that background task ends. "
-            "With route, a pressed option with no note goes straight to the agent the route names. "
-            "A system message on your next turn tells you how a watch ended, "
-            "that the user dismissed an item without answering, or that an answer went through its route."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "title": {
-                    "type": "string",
-                    "description": 'The action or question, one line. Example: "Plug in the SD card".',
-                },
-                "detail": {
-                    "type": "string",
-                    "description": "What the user needs to do it: the exact command, link or path. Markdown.",
-                },
-                "unblocks": {
-                    "type": "string",
-                    "description": "What you will do once it is answered.",
-                },
-                "options": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Choices the user picks one of.",
-                },
-                "textAnswer": {
-                    "type": "boolean",
-                    "description": "The answer is a typed value: no done button. Ignored when options are given.",
-                },
-                "watch": {
-                    "type": "string",
-                    "description": (
-                        "The task id run_command returned for a background command that ends once the item is "
-                        "done, such as `gh pr checks 42 --watch`: `<conversation id>/task-N`."
-                    ),
-                },
-                "dismissOn": {
-                    "type": "array",
-                    "items": {"type": "integer", "minimum": 0, "maximum": 255},
-                    "description": (
-                        "The exit codes of the watched command that clear the item. Omit to clear on any exit. "
-                        "Another exit code leaves the item open, marked with that code; "
-                        "a canceled task leaves it open, marked stopped."
-                    ),
-                },
-                "route": {
-                    "type": "object",
-                    "description": (
-                        "Where a pressed option goes without you: the herdr agent that asked (agent), its own text "
-                        "for the ask (ref), and optionally, per option, the instruction it gets with that answer "
-                        "(followups). Needs options. Leave it out when the answer needs your judgment."
-                    ),
-                    "properties": {
-                        "agent": {"type": "string"},
-                        "ref": {"type": "string"},
-                        "followups": {"type": "object", "additionalProperties": {"type": "string"}},
+
+def tools_for(codex: bool) -> list[dict[str, object]]:
+    ask_guidance = (
+        "You receive the answer at the end of the turn or on the next user prompt. "
+        "Use this tool from the main thread."
+        if codex
+        else "The statusline and popup keep the item visible until answered. "
+        "Use ask_question only when you cannot continue without the answer. "
+        "With watch, the item clears itself when that background task ends. "
+        "A message tells you when the user answers or how the watch ended."
+    )
+    watch_properties = {} if codex else {
+        "watch": {
+            "type": "string",
+            "description": (
+                "The task id run_command returned for a background command that ends once the item is "
+                "done, such as `gh pr checks 42 --watch`: `<conversation id>/task-N`."
+            ),
+        },
+        "dismissOn": {
+            "type": "array",
+            "items": {"type": "integer", "minimum": 0, "maximum": 255},
+            "description": (
+                "The exit codes of the watched command that clear the item. Omit to clear on any exit. "
+                "Another exit code leaves the item open, marked with that code; "
+                "a canceled task leaves it open, marked stopped."
+            ),
+        },
+    }
+    tools: list[dict[str, object]] = [
+        {
+            "name": "add",
+            "description": (
+                f'Put an action or question on the "{store.TITLE}" list and keep working. '
+                "Use it when you can make progress while the user acts or answers. "
+                "Options become buttons. Without options or textAnswer, the item has a done action. "
+                "The user can add a note to any answer. Never ask for a secret because replies enter the transcript. "
+                "Call resolve if the item is done or stops mattering. "
+                "With route, a pressed option with no note goes straight to the agent the route names. "
+                "A notice on your next turn reports dismissals and relayed answers. " + ask_guidance
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": 'The action or question, one line. Example: "Plug in the SD card".',
                     },
-                    "required": ["agent", "ref"],
+                    "detail": {
+                        "type": "string",
+                        "description": "What the user needs to do it: the exact command, link or path. Markdown.",
+                    },
+                    "unblocks": {
+                        "type": "string",
+                        "description": "What you will do once it is answered.",
+                    },
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Choices the user picks one of.",
+                    },
+                    "textAnswer": {
+                        "type": "boolean",
+                        "description": "The answer is a typed value: no done button. Ignored when options are given.",
+                    },
+                    **watch_properties,
+                    "route": {
+                        "type": "object",
+                        "description": (
+                            "Where a pressed option goes without you: the herdr agent that asked (agent), its own text "
+                            "for the ask (ref), and optionally, per option, the instruction it gets with that answer "
+                            "(followups). Needs options. Leave it out when the answer needs your judgment."
+                        ),
+                        "properties": {
+                            "agent": {"type": "string"},
+                            "ref": {"type": "string"},
+                            "followups": {"type": "object", "additionalProperties": {"type": "string"}},
+                        },
+                        "required": ["agent", "ref"],
+                    },
                 },
+                "required": ["title"],
             },
-            "required": ["title"],
         },
-    },
-    {
-        "name": "resolve",
-        "description": (
-            f'Take an item off the "{store.TITLE}" list: you saw it done, or it no longer matters. '
-            "Not needed after the user answers it."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "id": {"type": "string", "description": "The id add returned."},
+        {
+            "name": "resolve",
+            "description": (
+                f'Take an item off the "{store.TITLE}" list: you saw it done, or it no longer matters. '
+                "Not needed after the user answers it."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "The id add returned."},
+                },
+                "required": ["id"],
             },
-            "required": ["id"],
         },
-    },
-    {
-        "name": "list",
-        "description": f'List currently open items on the "{store.TITLE}" list for this session.',
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
+        {
+            "name": "list",
+            "description": f'List currently open items on the "{store.TITLE}" list for this session.',
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+            },
         },
-    },
-]
+    ]
+    return tools
 
 
 _WATCH_POLLER: store.WatchPoller | None = None
@@ -142,13 +151,19 @@ def _text_result(text: str, *, is_error: bool = False) -> dict[str, object]:
     return result
 
 
-def handle_tool_call(name: str, arguments: dict[str, object]) -> dict[str, object]:
+def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = False) -> dict[str, object]:
+    thread = store.clean_text(arguments.get("_woy_thread")) if codex else None
+    if codex and thread is None:
+        return _text_result("Trust the waiting-on-you hooks in Codex /hooks to bind this call to its thread.", is_error=True)
+
     if name == "add":
         title = store.clean_text(arguments.get("title"))
         if title is None:
             return _text_result("title is required", is_error=True)
         options = store.clean_texts(arguments.get("options"))
         text_answer = options is None and arguments.get("textAnswer") is True
+        if codex and ("watch" in arguments or "dismissOn" in arguments):
+            return _text_result("Codex items do not support background watches.", is_error=True)
         watch = store.clean_text(arguments.get("watch"))
         if watch is not None and not agy_tasks.TASK_ID.fullmatch(watch):
             return _text_result(
@@ -172,15 +187,18 @@ def handle_tool_call(name: str, arguments: dict[str, object]) -> dict[str, objec
             unblocks=store.clean_text(arguments.get("unblocks")),
             options=options,
             text_answer=text_answer,
+            conversation_id=thread,
+            pane_id=store.clean_text(arguments.get("_woy_pane")) if codex else None,
+            cwd=store.clean_text(arguments.get("_woy_cwd")) if codex else None,
+            delivery="queue" if codex else None,
+            use_environment=not codex,
             watch=watch,
             dismiss_on=dismiss_on,
             watch_owner=poller.owner_id if poller is not None else None,
             route=route,
         )
         if poller is None:
-            return _text_result(
-                f"Added as {item.id}. Keep working; a message will tell you when the user answers it."
-            )
+            return _text_result(f"Added as {item.id}. Keep working while the user answers.")
         poller.start()
         return _text_result(
             f"Added as {item.id}, watching {watch}. "
@@ -191,14 +209,14 @@ def handle_tool_call(name: str, arguments: dict[str, object]) -> dict[str, objec
         item_id = store.clean_text(arguments.get("id"))
         if item_id is None:
             return _text_result("id is required", is_error=True)
-        removed = store.resolve_item(item_id)
+        removed = store.resolve_item(item_id, conversation_id=thread)
         if removed is None:
             return _text_result(f"no item {item_id} on the pane", is_error=True)
         return _text_result(f"Removed {removed.id}.")
 
     if name == "list":
-        pane_id = store.clean_text(os.environ.get("HERDR_PANE_ID"))
-        conv_id = store.clean_text(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+        pane_id = None if codex else store.clean_text(os.environ.get("HERDR_PANE_ID"))
+        conv_id = thread if codex else store.clean_text(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
         items = store.list_items(
             pane_id=pane_id,
             conversation_id=conv_id,
@@ -215,7 +233,7 @@ def handle_tool_call(name: str, arguments: dict[str, object]) -> dict[str, objec
     return _text_result(f"unknown tool: {name}", is_error=True)
 
 
-def handle_request(message: dict[str, object]) -> dict[str, object] | None:
+def handle_request(message: dict[str, object], *, codex: bool = False) -> dict[str, object] | None:
     method = message.get("method")
     msg_id = message.get("id")
     params_raw = message.get("params")
@@ -244,7 +262,7 @@ def handle_request(message: dict[str, object]) -> dict[str, object] | None:
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools_for(codex)}}
 
     if method == "tools/call":
         tool_name = store.clean_text(params.get("name")) or ""
@@ -253,7 +271,7 @@ def handle_request(message: dict[str, object]) -> dict[str, object] | None:
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
-            "result": handle_tool_call(tool_name, args),
+            "result": handle_tool_call(tool_name, args, codex=codex),
         }
 
     return {
@@ -322,6 +340,7 @@ def _exit_on_signal(_signum: int, _frame: object) -> None:
 
 
 def main() -> int:
+    codex = "--codex" in sys.argv[1:]
     signal.signal(signal.SIGTERM, _exit_on_signal)
     signal.signal(signal.SIGHUP, _exit_on_signal)
     try:
@@ -329,7 +348,7 @@ def main() -> int:
             message, framing = _read_message()
             if message is None:
                 return 0
-            response = handle_request(message)
+            response = handle_request(message, codex=codex)
             if response is not None:
                 _write_message(response, framing)
     finally:

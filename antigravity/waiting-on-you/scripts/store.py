@@ -468,6 +468,8 @@ def add_item(
     dismiss_on: tuple[int, ...] | None = None,
     watch_owner: str | None = None,
     route: Route | None = None,
+    *,
+    use_environment: bool = True,
 ) -> WaitingItem:
     """Add an item. With `watch`, the `WatchPoller` named by `watch_owner` polls that background task. With
     `route`, `answer_item` sends a pressed option with no note through woy-relay."""
@@ -475,8 +477,11 @@ def add_item(
     if cleaned_title is None:
         raise ValueError("title is required")
 
-    resolved_pane = clean_text(pane_id) or clean_text(os.environ.get("HERDR_PANE_ID"))
-    resolved_conv = clean_text(conversation_id) or clean_text(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+    resolved_pane = clean_text(pane_id)
+    resolved_conv = clean_text(conversation_id)
+    if use_environment:
+        resolved_pane = resolved_pane or clean_text(os.environ.get("HERDR_PANE_ID"))
+        resolved_conv = resolved_conv or clean_text(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
     resolved_cwd = clean_text(cwd) or os.getcwd()
     cleaned_watch = clean_text(watch)
 
@@ -513,7 +518,7 @@ def add_item(
     return item
 
 
-def resolve_item(item_id: str) -> WaitingItem | None:
+def resolve_item(item_id: str, *, conversation_id: str | None = None) -> WaitingItem | None:
     cleaned_id = clean_text(item_id)
     if cleaned_id is None:
         return None
@@ -522,7 +527,11 @@ def resolve_item(item_id: str) -> WaitingItem | None:
     with _locked_state() as (path, state):
         remaining: list[WaitingItem] = []
         for item in state.items:
-            if item.id == cleaned_id and removed is None:
+            if (
+                item.id == cleaned_id
+                and removed is None
+                and (conversation_id is None or item.conversation_id == conversation_id)
+            ):
                 removed = item
             else:
                 remaining.append(item)
@@ -658,14 +667,16 @@ def _herdr_pane_status(pane_id: str) -> str | None:
     return clean_text(agent.get("agent_status")) if agent is not None else None
 
 
-def _herdr_pane_conversation_id(pane_id: str) -> str | None:
+def live_pane_conversation(pane_id: str) -> str | None:
     agent = _herdr_pane_agent(pane_id)
-    if agent is not None:
-        session = agent.get("agent_session")
-        if isinstance(session, dict):
-            conv_id = clean_text(session.get("value"))
-            if conv_id is not None:
-                return conv_id
+    session = agent.get("agent_session") if agent is not None else None
+    return clean_text(session.get("value")) if isinstance(session, dict) else None
+
+
+def _herdr_pane_conversation_id(pane_id: str) -> str | None:
+    conv_id = live_pane_conversation(pane_id)
+    if conv_id is not None:
+        return conv_id
     with _locked_state() as (_path, state):
         return clean_text(state.pane_sessions.get(pane_id, {}).get("conversationId"))
 

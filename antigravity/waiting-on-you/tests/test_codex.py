@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import codex_hook
+import mcp_server
+import store
+
+
+class CodexWaitingOnYouTest(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        environment = patch.dict(os.environ, {
+            "WAITING_ON_YOU_STATE_FILE": str(Path(directory.name) / "state.json"),
+            "WAITING_ON_YOU_SKIP_HERDR": "1",
+            "HERDR_PANE_ID": "other-pane",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def call_tool(self, thread: str, name: str, **arguments: object) -> dict[str, object]:
+        hook = codex_hook.handle_hook({
+            "hook_event_name": "PreToolUse",
+            "session_id": thread,
+            "cwd": "/same-checkout",
+            "tool_input": arguments,
+        })
+        return mcp_server.handle_tool_call(name, hook["hookSpecificOutput"]["updatedInput"], codex=True)
+
+    def test_thread_binding_ignores_inherited_pane_and_stale_tool_arguments(self) -> None:
+        self.assertTrue(mcp_server.handle_tool_call("add", {"title": "Unbound"}, codex=True)["isError"])
+        self.call_tool("first", "add", title="Confirm", options=["Yes", "No"], _woy_thread="second")
+        item, = store.list_items(all_panes=True)
+        self.assertEqual(item.conversation_id, "first")
+        self.assertEqual(item.cwd, "/same-checkout")
+        self.assertIsNone(item.pane_id)
+        self.assertIn(item.id, self.call_tool("first", "list")["content"][0]["text"])
+        self.assertNotIn(item.id, self.call_tool("second", "list")["content"][0]["text"])
+        self.assertTrue(self.call_tool("second", "resolve", id=item.id)["isError"])
+
+        _, _, mode = store.answer_item(item.id, choice="Yes")
+        self.assertEqual(mode, "queued")
+        self.assertEqual(codex_hook.handle_hook({"hook_event_name": "Stop", "session_id": "second"}), {})
+        stop = {"hook_event_name": "Stop", "session_id": "first"}
+        output = codex_hook.handle_hook(stop)
+        self.assertEqual(output["decision"], "block")
+        self.assertIn('picked "Yes"', output["reason"])
+        self.assertEqual(codex_hook.handle_hook(stop), {})
+
+    def test_replies_and_notices_reach_the_next_prompt(self) -> None:
+        with patch.object(store, "live_pane_conversation", return_value="first"):
+            self.call_tool("first", "add", title="Choose a label", textAnswer=True)
+            self.call_tool("first", "add", title="Optional action")
+        reply, dismiss = store.list_items(all_panes=True)
+        self.assertEqual(reply.pane_id, "other-pane")
+        store.answer_item(reply.id, note="A label")
+        store.dismiss_item(dismiss.id)
+
+        stop = {"hook_event_name": "Stop", "session_id": "first", "stop_hook_active": True}
+        self.assertEqual(codex_hook.handle_hook(stop), {})
+        prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "first"}
+        result = codex_hook.handle_hook(prompt)
+        context = result["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("A label", context)
+        self.assertIn("Optional action", context)
+        self.assertEqual(codex_hook.handle_hook(prompt), {})

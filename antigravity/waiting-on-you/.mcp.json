@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "woy": {
+      "command": "python3",
+      "cwd": ".",
+      "args": ["scripts/mcp_server.py", "--codex"],
+      "env_vars": ["WAITING_ON_YOU_STATE_FILE", "XDG_STATE_HOME", "HERDR_BIN_PATH", "HERDR_SOCKET_PATH", "HERDR_SESSION"]
+    }
+  }
+}

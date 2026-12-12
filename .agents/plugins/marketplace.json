@@ -1,0 +1,11 @@
+{
+  "name": "davids-ai-toolset",
+  "interface": {"displayName": "David's AI Toolset"},
+  "plugins": [
+    {
+      "name": "waiting-on-you",
+      "source": {"source": "local", "path": "./antigravity/waiting-on-you"},
+      "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"}
+    }
+  ]
+}

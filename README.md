@@ -43,8 +43,9 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 
 - [shell-guards](opencode/shell-guards): runs shell-guards before every opencode2 `shell` call.
 
-### Codex hooks
+### Codex plugins and hooks
 
 - [duplicate-thread-guard](codex/duplicate-thread-guard): stops an agent from creating the same Codex app task twice.
 - [sfw-package-manager-guard](codex/sfw-package-manager-guard): Codex `PreToolUse` hook config blocking unshimmed package installs.
 - [shell-guards](codex/shell-guards): Codex `PreToolUse` hook config running `shell-guards`.
+- [waiting-on-you](codex/waiting-on-you): non-blocking actions and questions for Codex with the shared herdr pane.
