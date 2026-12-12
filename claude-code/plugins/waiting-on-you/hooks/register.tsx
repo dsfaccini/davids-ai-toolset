@@ -352,7 +352,7 @@ const hex = (value: string): string =>
 const lastLine = (value: string | undefined): string =>
   (value ?? '').trim().split('\n').filter(line => line.trim() !== '').pop() ?? 'no output'
 
-const exitCode = (value: string | undefined): string => /Exit code (\d+)/.exec(value ?? '')?.[1] ?? 'non-zero'
+const exitCode = (value: string | undefined): string | undefined => /Exit code (\d+)/.exec(value ?? '')?.[1]
 
 // Sends a pressed option to the agent the route names, through a `woy-relay`
 // command on PATH that confirms delivery. The payload goes hex-encoded, so no
@@ -374,9 +374,9 @@ const relay = async ($: EngineInterface, item: WaitingItem, route: Route, choice
     return ran.deny !== undefined
       ? `the woy-relay call was refused: ${ran.deny}`
       : ran.isError === true
-        ? `woy-relay exited ${exitCode(ran.text)}, delivery unconfirmed: ${lastLine(ran.text)}`
+        ? `${exitCode(ran.text) === undefined ? 'woy-relay did not finish' : `woy-relay exited ${exitCode(ran.text)}`}, delivery unconfirmed: ${lastLine(ran.text)}`
         : isRecord(ran.result) && ran.result.backgroundTaskId !== undefined
-          ? 'woy-relay moved to the background before it finished, delivery unconfirmed'
+          ? `woy-relay moved to background task ${String(ran.result.backgroundTaskId)} before it finished, delivery unconfirmed`
           : undefined
   } catch (error) {
     return `the woy-relay call was refused: ${error instanceof Error ? error.message : String(error)}`

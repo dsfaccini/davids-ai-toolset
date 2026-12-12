@@ -9,6 +9,7 @@ import curses
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -332,7 +333,7 @@ def _answer(
 ) -> tuple[store.WaitingItem, str, str]:
     """`store.answer_item`, saying so while a routed answer waits on woy-relay, then dropping the keys typed meanwhile,
     which would otherwise answer whichever item is selected next."""
-    if item.route is not None:
+    if item.route is not None and choice is not None and note is None and not images:
         height, width = stdscr.getmaxyx()
         with contextlib.suppress(curses.error):
             stdscr.addnstr(height - 1, 0, f" Sending to {item.route.agent}…".ljust(width - 1), width - 1, curses.A_DIM)
@@ -610,6 +611,12 @@ def main(argv: list[str] | None = None) -> int:
         print("waiting-on-you popup requires a TTY (use subcommands: list, answer, resolve).", file=sys.stderr)
         return 2
 
+    # Closing the pane sends SIGHUP. As an exception it lets a routed answer in flight still reach the agent.
+    def _exit_on_signal(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(signum, _exit_on_signal)
     curses.wrapper(lambda stdscr: _run_tui(stdscr, initial_all=bool(args.all)))
     return 0
 

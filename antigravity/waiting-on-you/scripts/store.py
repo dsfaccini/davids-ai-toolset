@@ -829,23 +829,28 @@ def answer_item(
                 message = f"{message}\nRouted to {target.route.agent}, not relayed: {why}."
                 state.pending_answers.append(_pending_answer(target, message, time.time(), cleaned_images))
             _save_unlocked(path, state)
-        if interrupted is not None:
-            raise interrupted
         if why is None:
             return target, message, f"relayed to {target.route.agent}"
+        if interrupted is not None:
+            _deliver_if_idle(target, message)
+            raise interrupted
 
-    # If the target pane uses herdr prompt delivery and is idle/done, deliver right away and unqueue.
-    if target.delivery != "queue" and target.pane_id is not None:
-        status = _herdr_pane_status(target.pane_id)
-        if status in ("idle", "done") and _send_herdr_prompt(target.pane_id, message):
-            with _locked_state() as (path, state):
-                state.pending_answers = [
-                    ans for ans in state.pending_answers if not (ans.id == target.id and ans.text == message)
-                ]
-                _save_unlocked(path, state)
-            return target, message, "prompt"
+    return target, message, "prompt" if _deliver_if_idle(target, message) else "queued"
 
-    return target, message, "queued"
+
+def _deliver_if_idle(target: WaitingItem, message: str) -> bool:
+    """Prompt the item's pane with its pending answer when the pane uses herdr prompt delivery and is idle or done."""
+    if target.delivery == "queue" or target.pane_id is None:
+        return False
+    status = _herdr_pane_status(target.pane_id)
+    if status not in ("idle", "done") or not _send_herdr_prompt(target.pane_id, message):
+        return False
+    with _locked_state() as (path, state):
+        state.pending_answers = [
+            ans for ans in state.pending_answers if not (ans.id == target.id and ans.text == message)
+        ]
+        _save_unlocked(path, state)
+    return True
 
 
 def drain_pending_answers(

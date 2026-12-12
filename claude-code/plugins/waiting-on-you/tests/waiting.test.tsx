@@ -690,7 +690,7 @@ test('a routed item answered with a note, a note alone, or a failed or refused r
     'The user replied on the "Waiting on you" pane: alone1 [alone1]\nask me tomorrow\nRouted to gates-mgr, not relayed: the user answered without picking an option.',
     'The user picked "no" on the "Waiting on you" pane: fail01 [fail01]\nRouted to gates-mgr, not relayed: woy-relay exited 3, delivery unconfirmed: herdr-send: gates-mgr took the message but started no turn.',
     'The user picked "yes" on the "Waiting on you" pane: deny01 [deny01]\nRouted to gates-mgr, not relayed: the woy-relay call was refused: auto mode blocked it.',
-    'The user picked "yes" on the "Waiting on you" pane: bkgd01 [bkgd01]\nRouted to gates-mgr, not relayed: woy-relay moved to the background before it finished, delivery unconfirmed.',
+    'The user picked "yes" on the "Waiting on you" pane: bkgd01 [bkgd01]\nRouted to gates-mgr, not relayed: woy-relay moved to background task b123 before it finished, delivery unconfirmed.',
   ])
 })
 
