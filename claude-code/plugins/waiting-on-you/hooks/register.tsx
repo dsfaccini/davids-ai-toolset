@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { WaitingItem } from '../types'
+import type { Route, WaitingItem } from '../types'
 
 const PANE = 'waiting-on-you'
 const TITLE = 'Waiting on you'
@@ -14,9 +14,9 @@ const dismissing = atom({ plugin: 'waiting-on-you', key: 'dismissing' }, [], {
 // What the user has typed in each item's note field, by item id. It is not in
 // $.state, where reading it while drawing would redraw the pane on each key.
 const drafts = new Map<string, string>()
-// Lines for the agent about items the user dismissed, attached to the next prompt
-// so a dismiss starts no turn.
-const dismissedNotes: string[] = []
+// Lines for the agent about items the user dismissed, or answered through a
+// relay, attached to the next prompt so neither starts a turn.
+const asideNotes: string[] = []
 // How each background task this process heard end did so, by task id, so add can
 // refuse to watch a task that already ended.
 const endedTasks = new Map<string, TaskEnd>()
@@ -32,8 +32,9 @@ const noteLabels = (item: WaitingItem) =>
 const SAVED_FOR_MS = 30 * 24 * 60 * 60 * 1000
 
 const savedKey = async ($: EngineInterface) => `items:${await $.session.id()}`
-// The ids of the items the user dismissed in a session. A dismissal leaves no
-// line in the transcript, so a resume that replays the transcript reads these.
+// The ids of the items the user dismissed, or answered through a relay, in a
+// session. Neither leaves a line in the transcript, so a resume that replays the
+// transcript reads these.
 const dismissedKey = async ($: EngineInterface) => `dismissed:${await $.session.id()}`
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -69,6 +70,22 @@ const RULE = [
 const text = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 
+const toRoute = (value: unknown, options: readonly string[] | undefined): Route | undefined => {
+  const agent = isRecord(value) ? text(value.agent) : undefined
+  const ref = isRecord(value) ? text(value.ref) : undefined
+  if (!isRecord(value) || agent === undefined || ref === undefined || options === undefined) {
+    return undefined
+  }
+  const followups = Object.fromEntries(
+    options.flatMap(option => {
+      const followup = isRecord(value.followups) ? text(value.followups[option]) : undefined
+      return followup === undefined ? [] : [[option, followup]]
+    }),
+  )
+
+  return { agent, ref, followups: Object.keys(followups).length > 0 ? followups : undefined }
+}
+
 const texts = (value: unknown): string[] | undefined => {
   if (!Array.isArray(value)) {
     return undefined
@@ -96,6 +113,7 @@ const toItem = (id: string, input: Readonly<Record<string, unknown>>): WaitingIt
     textAnswer: options === undefined && input.textAnswer === true ? true : undefined,
     watch,
     dismissOn: watch !== undefined && dismissOn.length > 0 ? dismissOn : undefined,
+    route: toRoute(input.route, options),
   }
 }
 
@@ -322,12 +340,65 @@ const take = async ($: EngineInterface, id: string): Promise<boolean> => {
   return isTaken
 }
 
+const remember = async ($: EngineInterface, id: string) => {
+  const key = await dismissedKey($)
+  const ids = savedIds(await $.store.get(key))
+  await $.store.set(key, { savedAt: await $.clock.now(), ids: [...ids, id] })
+}
+
+const hex = (value: string): string =>
+  [...new TextEncoder().encode(value)].map(byte => byte.toString(16).padStart(2, '0')).join('')
+
+const lastLine = (value: string | undefined): string =>
+  (value ?? '').trim().split('\n').filter(line => line.trim() !== '').pop() ?? 'no output'
+
+// Sends a pressed option to the agent the route names, through a `woy-relay`
+// command on PATH that confirms delivery. The payload goes hex-encoded, so no
+// title or option reaches a shell. Undefined once woy-relay exited 0; otherwise
+// why the answer goes to this session as a prompt instead.
+const relay = async ($: EngineInterface, item: WaitingItem, route: Route, choice: string): Promise<string | undefined> => {
+  const payload = { agent: route.agent, ref: route.ref, choice, title: item.title, followup: route.followups?.[choice] }
+  try {
+    const ran = await $.agent.call({
+      tool: 'Bash',
+      input: {
+        command: `woy-relay ${hex(JSON.stringify(payload))}`,
+        description: 'Relay a waiting-on-you answer',
+        timeout: 60_000,
+      },
+    })
+    return ran.deny !== undefined
+      ? `the woy-relay call was refused: ${ran.deny}`
+      : ran.isError === true
+        ? `woy-relay failed: ${lastLine(ran.text)}`
+        : undefined
+  } catch (error) {
+    return `the woy-relay call was refused: ${error instanceof Error ? error.message : String(error)}`
+  }
+}
+
 const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, typed?: string) => {
   const note = text(typed ?? drafts.get(item.id))
   if (choice === undefined && note === undefined && (typed !== undefined || item.textAnswer === true)) {
     return
   }
   if (!(await take($, item.id))) {
+    return
+  }
+  const { route } = item
+  const why =
+    route === undefined
+      ? undefined
+      : choice === undefined
+        ? 'the user answered with a note alone'
+        : note !== undefined
+          ? 'the user added a note'
+          : await relay($, item, route, choice)
+  if (route !== undefined && choice !== undefined && why === undefined) {
+    asideNotes.push(
+      `waiting-on-you: the user picked "${choice}" on the item "${item.title}" [${item.id}]; woy-relay delivered it to ${route.agent}.`,
+    )
+    await remember($, item.id)
     return
   }
   const head = `on the "${TITLE}" pane: ${item.title} [${item.id}]`
@@ -337,7 +408,8 @@ const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, ty
         ? [`The user replied ${head}`, note]
         : [`The user marked done ${head}`, note && `Note: ${note}`]
       : [`The user picked "${choice}" ${head}`, note && `Note: ${note}`]
-  await $.prompt.submit({ text: lines.filter(line => line).join('\n') })
+  const routed = route && why && `Routed to ${route.agent}, not relayed: ${why}.`
+  await $.prompt.submit({ text: [...lines, routed].filter(line => line).join('\n') })
 }
 
 // Takes an item off without an answer. It starts no turn: the agent reads that
@@ -347,10 +419,8 @@ const dismiss = async ($: EngineInterface, item: WaitingItem) => {
   if (!(await take($, item.id))) {
     return
   }
-  dismissedNotes.push(`waiting-on-you: the user dismissed the item "${item.title}" [${item.id}] without answering it.`)
-  const key = await dismissedKey($)
-  const ids = savedIds(await $.store.get(key))
-  await $.store.set(key, { savedAt: await $.clock.now(), ids: [...ids, item.id] })
+  asideNotes.push(`waiting-on-you: the user dismissed the item "${item.title}" [${item.id}] without answering it.`)
+  await remember($, item.id)
 }
 
 export const register: Register = on => {
@@ -401,6 +471,7 @@ export const register: Register = on => {
         'Call resolve if you see the item done first, or it stops mattering.',
         'When a background task you started watches for the thing itself (a PR merging, an approval), pass its id as watch: the item clears itself when the task exits with a code in dismissOn, or with any code when dismissOn is omitted. A stopped task leaves the item.',
         "The task's notification then tells you whether the item cleared.",
+        'With route, a press on an option with no note goes straight to the agent the route names, and you read that it went beside your next prompt. Any other answer, or a relay that fails, reaches you as a prompt.',
       ].join(' '),
       inputSchema: {
         type: 'object',
@@ -437,6 +508,17 @@ export const register: Register = on => {
             description:
               'The exit codes of the watch task that clear the item, such as [0, 3] for an approval wait that exits 0 approved and 3 denied. Omitted, any exit clears it. A task that reports no exit code (a background agent, a Monitor whose stream ended) counts as 0 when it completes and 1 when it fails; an agent stopped at its turn limit counts as stopped.',
           },
+          route: {
+            type: 'object',
+            description:
+              'Where a pressed option goes without you: the herdr agent that asked (agent), its own text for the ask (ref), and optionally, per option, the instruction it gets with that answer (followups). Needs options. Leave it out when the answer needs your judgment.',
+            properties: {
+              agent: { type: 'string' },
+              ref: { type: 'string' },
+              followups: { type: 'object', additionalProperties: { type: 'string' } },
+            },
+            required: ['agent', 'ref'],
+          },
         },
         required: ['title'],
       },
@@ -468,14 +550,14 @@ export const register: Register = on => {
   })
 
   // A background task's end clears the items that watch it, and the agent reads
-  // what happened beside that task's notification. The user's dismissals since
-  // the last prompt go beside whatever prompt comes next.
+  // what happened beside that task's notification. The user's dismissals and
+  // relays since the last prompt go beside whatever prompt comes next.
   on('prompt.submit', async ($, e, next) => {
     if (e.command !== undefined) {
       return next(e)
     }
-    const dismissals = [...dismissedNotes]
-    const notes = [...dismissals]
+    const asides = [...asideNotes]
+    const notes = [...asides]
     if (e.origin.kind === 'task-notification') {
       const ends = taskEnds(e.text)
       for (const [id, end] of ends) {
@@ -488,7 +570,7 @@ export const register: Register = on => {
           items,
           all => {
             const settled = settle(all, ends)
-            notes.splice(dismissals.length, Infinity, ...settled.notes)
+            notes.splice(asides.length, Infinity, ...settled.notes)
             isEmptied = all.length > 0 && settled.left.length === 0
             return settled.left
           },
@@ -500,12 +582,12 @@ export const register: Register = on => {
       }
     }
     const result = await next(notes.length === 0 ? e : { ...e, context: [...(e.context ?? []), notes.join('\n')] })
-    // A dropped prompt reached nobody: its dismissals wait for the next one.
+    // A dropped prompt reached nobody: its dismissals and relays wait for the next one.
     if (!('drop' in result)) {
-      for (const note of dismissals) {
-        const i = dismissedNotes.indexOf(note)
+      for (const note of asides) {
+        const i = asideNotes.indexOf(note)
         if (i >= 0) {
-          dismissedNotes.splice(i, 1)
+          asideNotes.splice(i, 1)
         }
       }
     }
@@ -522,6 +604,9 @@ export const register: Register = on => {
     const item = toItem(e.tool_use_id.slice(-6), e)
     if (item === undefined) {
       return { deny: 'title is required' }
+    }
+    if (e.route !== undefined && item.route === undefined) {
+      return { deny: 'route needs options, and an agent and a ref that are not empty' }
     }
     if (item.watch !== undefined && e.dismissOn !== undefined && item.dismissOn === undefined) {
       return { deny: 'dismissOn needs at least one integer exit code; leave it out to clear the item on any exit' }

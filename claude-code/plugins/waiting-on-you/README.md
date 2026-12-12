@@ -10,6 +10,10 @@ To drop an item without answering, press its **✕** and confirm. That starts no
 
 An item can clear itself. When the agent has a background task watching for the thing itself, such as a PR merging or an approval, it passes that task's id as `watch`. When the task exits with a code in `dismissOn` (any code, when it gives none), the item leaves the pane and the agent reads so beside the task's notification. Any other exit, or a stopped task, leaves the item on the pane with a line saying how its watch ended.
 
+An answer can go straight to another agent. When the agent passes `route`, a press on an option with no note runs `woy-relay <hex>` as a Bash call of the main session, and starts no turn: the agent reads that the answer went beside its next prompt, and the item stays gone after a resume. Any other answer to a routed item (a note, a note alone), a `woy-relay` that exits non-zero, or a call that a hook, a permission dialog or auto mode refuses sends the answer as a prompt, as without a route, with a line saying why it was not relayed.
+
+`woy-relay` is a command you put on PATH. Its one argument is the hex-encoded UTF-8 JSON `{"agent", "ref", "choice", "title", "followup"}`, so no title or option reaches a shell. It exits 0 only once the other agent has the answer.
+
 ## Install
 
 At a Claude Code prompt:
@@ -28,7 +32,7 @@ The plugin adds a short rule to the system prompt of every session offered `add`
 
 ## Tools
 
-- `mcp__waiting-on-you__add`: `title`, plus optional `detail` (Markdown: the command, link or path), `unblocks` (what the agent does next), either `options` (one button each) or `textAnswer` (the answer is the note field; no done button), and `watch` (a background task's id) with `dismissOn` (the exit codes that clear the item). Returns the item's id, or refuses a `watch` task that already ended.
+- `mcp__waiting-on-you__add`: `title`, plus optional `detail` (Markdown: the command, link or path), `unblocks` (what the agent does next), either `options` (one button each) or `textAnswer` (the answer is the note field; no done button), `watch` (a background task's id) with `dismissOn` (the exit codes that clear the item), and `route` (needs `options`): `agent`, the herdr agent that asked; `ref`, that agent's own text for the ask; optional `followups`, the instruction sent with each option. Returns the item's id, or refuses a `watch` task that already ended or a `route` without options, `agent` or `ref`.
 - `mcp__waiting-on-you__resolve`: `id`. Removes an item the agent saw done, or no longer needs.
 
 ## Where it shows

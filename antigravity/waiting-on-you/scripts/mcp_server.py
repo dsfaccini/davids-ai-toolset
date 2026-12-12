@@ -30,8 +30,9 @@ TOOLS: list[dict[str, object]] = [
             "Never ask for a secret this way: the answer lands in the transcript. "
             "Call resolve if you see the item done first, or it stops mattering. "
             "With watch, the item clears itself when that background task ends. "
+            "With route, a pressed option with no note goes straight to the agent the route names. "
             "A system message on your next turn tells you how a watch ended, "
-            "or that the user dismissed an item without answering."
+            "that the user dismissed an item without answering, or that an answer went through its route."
         ),
         "inputSchema": {
             "type": "object",
@@ -72,6 +73,20 @@ TOOLS: list[dict[str, object]] = [
                         "Another exit code leaves the item open, marked with that code; "
                         "a canceled task leaves it open, marked stopped."
                     ),
+                },
+                "route": {
+                    "type": "object",
+                    "description": (
+                        "Where a pressed option goes without you: the herdr agent that asked (agent), its own text "
+                        "for the ask (ref), and optionally, per option, the instruction it gets with that answer "
+                        "(followups). Needs options. Leave it out when the answer needs your judgment."
+                    ),
+                    "properties": {
+                        "agent": {"type": "string"},
+                        "ref": {"type": "string"},
+                        "followups": {"type": "object", "additionalProperties": {"type": "string"}},
+                    },
+                    "required": ["agent", "ref"],
                 },
             },
             "required": ["title"],
@@ -147,6 +162,9 @@ def handle_tool_call(name: str, arguments: dict[str, object]) -> dict[str, objec
             return _text_result("dismissOn must be a non-empty list of exit codes 0-255", is_error=True)
         if dismiss_on is not None and watch is None:
             return _text_result("dismissOn needs watch", is_error=True)
+        route = store.clean_route(arguments.get("route"), options)
+        if arguments.get("route") is not None and route is None:
+            return _text_result(store.ROUTE_ERROR, is_error=True)
         poller = _watch_poller() if watch is not None else None
         item = store.add_item(
             title=title,
@@ -157,6 +175,7 @@ def handle_tool_call(name: str, arguments: dict[str, object]) -> dict[str, objec
             watch=watch,
             dismiss_on=dismiss_on,
             watch_owner=poller.owner_id if poller is not None else None,
+            route=route,
         )
         if poller is None:
             return _text_result(

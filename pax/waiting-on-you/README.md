@@ -10,9 +10,10 @@ Shares the persistent state store and herdr pane TUI with [`antigravity/waiting-
 - **Herdr integration**: syncs the `waiting_on_you` pane token to herdr for the peach indicator dot, and works with the same `prefix+y` herdr pane TUI (`antigravity/waiting-on-you/scripts/popup.py`).
 - **`/woy` slash command** (available mid-turn) to list, answer, or resolve items directly from Pax even outside herdr.
 - **Watched commands**: `waiting_on_you_add` takes the `Status:` path the `shell` tool prints for a background command as `watch`, and optional `dismiss_on` exit codes, and the item clears itself when that command ends. The outcomes match the [Antigravity README](../../antigravity/waiting-on-you/README.md#watches).
-- **Notices without a turn**: how a watch ended, or that you dismissed an item in the TUI, reaches the agent with its next model request (`before_model_request`), never through `send_input`, so it starts no turn.
+- **Routed items**: `waiting_on_you_add` takes `route`, and a pressed option with no note goes to another agent through `woy-relay`. The contract and the fallbacks match the [Antigravity README](../../antigravity/waiting-on-you/README.md#routes).
+- **Notices without a turn**: how a watch ended, that you dismissed an item in the TUI, or that an answer went through its route, reaches the agent with its next model request (`before_model_request`), never through `send_input`, so it starts no turn.
 
-The plugin never runs a command: the agent starts it with its own `shell` tool, so Pax's `/permissions` apply. The harness shell's job wrapper writes `status.json` as `{"pid": …, "exit_code": null}` and publishes the exit code when the command ends (143 when the job is stopped with SIGTERM). The plugin polls that file each second, and reads a `null` exit code from a wrapper that is gone (a SIGKILL) as stopped. Once the session ends (`on_session_end`), nothing polls its watches, so they read as stopped.
+The plugin runs no watched command: the agent starts it with its own `shell` tool, so Pax's `/permissions` apply. The harness shell's job wrapper writes `status.json` as `{"pid": …, "exit_code": null}` and publishes the exit code when the command ends (143 when the job is stopped with SIGTERM). The plugin polls that file each second, and reads a `null` exit code from a wrapper that is gone (a SIGKILL) as stopped. Once the session ends (`on_session_end`), nothing polls its watches, so they read as stopped.
 
 ## Install
 

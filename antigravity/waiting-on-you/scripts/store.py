@@ -32,6 +32,25 @@ _LOGGER = logging.getLogger("waiting-on-you")
 _KILLED_EXIT_CODES = frozenset(128 + sig for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGKILL, signal.SIGTERM))
 
 
+ROUTE_ERROR = "route needs options, and an agent and a ref that are not empty"
+
+
+@dataclass(frozen=True)
+class Route:
+    """Where a pressed option goes without the agent: the herdr agent that asked, its own text for the ask, and the
+    instruction sent with each option's answer."""
+
+    agent: str
+    ref: str
+    followups: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {"agent": self.agent, "ref": self.ref}
+        if self.followups:
+            data["followups"] = dict(self.followups)
+        return data
+
+
 @dataclass(frozen=True)
 class WaitingItem:
     id: str
@@ -50,6 +69,7 @@ class WaitingItem:
     watch_state: str | None = None
     watch_exit_code: int | None = None
     watch_owner: str | None = None
+    route: Route | None = None
 
     def to_dict(self) -> dict[str, object]:
         data: dict[str, object] = {
@@ -83,6 +103,8 @@ class WaitingItem:
             data["watchExitCode"] = self.watch_exit_code
         if self.watch_owner is not None:
             data["watchOwner"] = self.watch_owner
+        if self.route is not None:
+            data["route"] = self.route.to_dict()
         return data
 
     @classmethod
@@ -114,6 +136,7 @@ class WaitingItem:
             watch_state=clean_text(raw.get("watchState")) if watch is not None else None,
             watch_exit_code=clean_exit_code(raw.get("watchExitCode")),
             watch_owner=clean_text(raw.get("watchOwner")),
+            route=clean_route(raw.get("route"), options),
         )
 
 
@@ -229,6 +252,23 @@ def clean_texts(value: object) -> tuple[str, ...] | None:
         if cleaned is not None:
             out.append(cleaned)
     return tuple(out) if out else None
+
+
+def clean_route(value: object, options: tuple[str, ...] | None) -> Route | None:
+    """A route with an agent and a ref, on an item with options, keeping the followups of those options only."""
+    if not isinstance(value, dict) or options is None:
+        return None
+    agent = clean_text(value.get("agent"))
+    ref = clean_text(value.get("ref"))
+    if agent is None or ref is None:
+        return None
+    raw = value.get("followups")
+    followups = tuple(
+        (option, followup)
+        for option in options
+        if isinstance(raw, dict) and (followup := clean_text(raw.get(option))) is not None
+    )
+    return Route(agent=agent, ref=ref, followups=followups)
 
 
 def clean_exit_code(value: object) -> int | None:
@@ -427,8 +467,10 @@ def add_item(
     watch: str | None = None,
     dismiss_on: tuple[int, ...] | None = None,
     watch_owner: str | None = None,
+    route: Route | None = None,
 ) -> WaitingItem:
-    """Add an item. With `watch`, the `WatchPoller` named by `watch_owner` polls that background task."""
+    """Add an item. With `watch`, the `WatchPoller` named by `watch_owner` polls that background task. With
+    `route`, `answer_item` sends a pressed option with no note through woy-relay."""
     cleaned_title = clean_text(title)
     if cleaned_title is None:
         raise ValueError("title is required")
@@ -462,6 +504,7 @@ def add_item(
             dismiss_on=dismiss_on if cleaned_watch is not None else None,
             watch_state=WATCH_RUNNING if cleaned_watch is not None else None,
             watch_owner=clean_text(watch_owner) if cleaned_watch is not None else None,
+            route=route if options is not None else None,
         )
         state.items.append(item)
         _save_unlocked(path, state)
@@ -644,6 +687,45 @@ def _send_herdr_prompt(pane_id: str, text: str) -> bool:
         return False
 
 
+def _relay(item: WaitingItem, route: Route, choice: str) -> str | None:
+    """Send a pressed option to the agent the route names, through a `woy-relay` command on PATH that confirms
+    delivery. The payload goes hex-encoded as one argument, with no shell. None once woy-relay exited 0; otherwise
+    why the answer goes to the item's own agent instead."""
+    relay = shutil.which("woy-relay")
+    if relay is None:
+        return "woy-relay is not on PATH"
+    payload = {
+        "agent": route.agent,
+        "ref": route.ref,
+        "choice": choice,
+        "title": item.title,
+        "followup": dict(route.followups).get(choice),
+        "pane": item.pane_id,
+    }
+    try:
+        proc = subprocess.run(
+            [relay, json.dumps(payload).encode().hex()], capture_output=True, text=True, timeout=60, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"woy-relay failed: {exc}"
+    if proc.returncode == 0:
+        return None
+    lines = [line for line in proc.stderr.splitlines() if line.strip()]
+    return f"woy-relay failed: {lines[-1].strip() if lines else f'exit {proc.returncode}'}"
+
+
+def _pending_answer(item: WaitingItem, text: str, now: float, images: tuple[str, ...]) -> PendingAnswer:
+    return PendingAnswer(
+        id=item.id,
+        text=text,
+        created_at=now,
+        pane_id=item.pane_id,
+        conversation_id=item.conversation_id,
+        cwd=item.cwd,
+        images=images,
+    )
+
+
 def answer_item(
     item_id: str,
     *,
@@ -654,18 +736,25 @@ def answer_item(
 ) -> tuple[WaitingItem, str, str]:
     """Answer an item and deliver it immediately if idle, or queue for Stop/PreInvocation hook.
 
+    A pressed option with no note or image on an item with a route goes through woy-relay instead; the item's own
+    agent then reads a notice on its next turn. Any other answer to a routed item, or a relay that fails, is
+    delivered as usual with a line saying why it was not relayed.
+
     Returns (item, formatted_message, delivery_mode) where delivery_mode is
-    'prompt' (sent via herdr agent prompt) or 'queued' (will be injected by hook or plugin watcher).
+    'prompt' (sent via herdr agent prompt), 'queued' (will be injected by hook or plugin watcher),
+    or 'relayed to <agent>'.
     """
     cleaned_id = clean_text(item_id)
     if cleaned_id is None:
         raise ValueError("item id is required")
     cleaned_images = tuple(p for p in (clean_text(i) for i in images) if p is not None)
+    cleaned_choice = clean_text(choice)
 
     now = time.time()
     target: WaitingItem | None = None
     open_count = 0
     message = ""
+    why: str | None = None
     with _locked_state(now) as (path, state):
         remaining: list[WaitingItem] = []
         for item in state.items:
@@ -683,22 +772,38 @@ def answer_item(
             images=cleaned_images,
         )
         state.items = remaining
-        state.pending_answers.append(
-            PendingAnswer(
-                id=target.id,
-                text=message,
-                created_at=now,
-                pane_id=target.pane_id,
-                conversation_id=target.conversation_id,
-                cwd=target.cwd,
-                images=cleaned_images,
-            )
-        )
+        if target.route is not None:
+            if cleaned_choice is None:
+                why = "the user answered with a note alone"
+            elif clean_text(note) is not None or cleaned_images:
+                why = "the user added a note or an image"
+        if target.route is None or why is not None:
+            if target.route is not None:
+                message = f"{message}\nRouted to {target.route.agent}, not relayed: {why}."
+            state.pending_answers.append(_pending_answer(target, message, now, cleaned_images))
         _save_unlocked(path, state)
         if target.pane_id is not None:
             open_count = count_for_pane(state.items, target.pane_id)
 
     sync_herdr_pane(target.pane_id, open_count)
+
+    if target.route is not None and cleaned_choice is not None and why is None:
+        why = _relay(target, target.route, cleaned_choice)
+        with _locked_state() as (path, state):
+            if why is None:
+                _queue_notice(
+                    state,
+                    target,
+                    f'The user picked "{cleaned_choice}" on the {_item_head(target)}; '
+                    f"woy-relay delivered it to {target.route.agent}",
+                    time.time(),
+                )
+            else:
+                message = f"{message}\nRouted to {target.route.agent}, not relayed: {why}."
+                state.pending_answers.append(_pending_answer(target, message, time.time(), cleaned_images))
+            _save_unlocked(path, state)
+        if why is None:
+            return target, message, f"relayed to {target.route.agent}"
 
     # If the target pane uses herdr prompt delivery and is idle/done, deliver right away and unqueue.
     if target.delivery != "queue" and target.pane_id is not None:

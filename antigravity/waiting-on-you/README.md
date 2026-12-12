@@ -8,6 +8,7 @@ Because `agy` CLI has no native TUI side-pane mod API, this plugin combines:
 - **Always-on rule** (`rules/AGENTS.md`) instructing the agent to use `waiting-on-you` for non-blocking asks and reserve `ask_question` for blockers.
 - **Lifecycle hooks** (`hooks.json`) delivering queued answers on `Stop` / `PreInvocation` when the agent is mid-turn, and notices (how a watch ended, a dismissal) as system messages on `PreInvocation` only, so a notice never starts a turn.
 - **Watched tasks**: `add` takes the id of a background `run_command` task as `watch`, and the item clears itself when that task ends (see [Watches](#watches)).
+- **Routed items**: `add` takes `route`, and a pressed option with no note goes to another agent through `woy-relay` (see [Routes](#routes)).
 - **`/statusline` script** (`scripts/statusline.py`) showing `<N> waiting on you · <title> · prefix+y` beneath the built-in status bar.
 - **Herdr pane TUI & CLI** (`scripts/popup.py`) to inspect and answer open items across the originating pane or all panes, delivering immediately via `herdr agent prompt` when idle or queuing for the `Stop` hook while working, and syncing the `waiting_on_you` pane token to herdr so panes/tabs/workspaces show the peach indicator dot.
 
@@ -52,7 +53,15 @@ An item can wait on something outside the conversation, such as a PR's checks or
 - While the task runs, the item shows a dim line saying it clears itself when its watch ends.
 - The agent learns how each watch ended from a system message on its next turn.
 
-The plugin never runs a command: the agent starts the task with its own `run_command`, so Antigravity's approvals and `PreToolUse` hooks apply. No hook reports a task's end, so the MCP server polls each second, and the `PreInvocation` hook checks before each model call, for the message Antigravity stores when the task ends, under `~/.gemini/antigravity-cli/brain/<conversation id>/.system_generated/messages/`: its `sender` is the task id, and its text reads `Task id "…" finished with result:` with a `Command exited with code N.` line, or `… was canceled with result:`. That text is not a documented format, so a change in it leaves watches running until the session ends. A crashed session's watches read as stopped the next time anything reads the list.
+The plugin runs no watched command: the agent starts the task with its own `run_command`, so Antigravity's approvals and `PreToolUse` hooks apply. No hook reports a task's end, so the MCP server polls each second, and the `PreInvocation` hook checks before each model call, for the message Antigravity stores when the task ends, under `~/.gemini/antigravity-cli/brain/<conversation id>/.system_generated/messages/`: its `sender` is the task id, and its text reads `Task id "…" finished with result:` with a `Command exited with code N.` line, or `… was canceled with result:`. That text is not a documented format, so a change in it leaves watches running until the session ends. A crashed session's watches read as stopped the next time anything reads the list.
+
+## Routes
+
+An answer can go straight to another agent. `add` takes `route` on an item with options: `agent`, the herdr agent that asked; `ref`, that agent's own text for the ask; optional `followups`, the instruction sent with each option.
+
+- A pressed option with no note or image runs `woy-relay <hex>` from the TUI's process (or `/woy` in Pax), with no shell. Exit 0: the item is gone, nothing is sent to the agent that added it, and it reads that the answer went through its route in a system message on its next turn.
+- A note, an image, a note alone, a `woy-relay` that exits non-zero, or no `woy-relay` on PATH: the answer is delivered as without a route, with a line saying why it was not relayed.
+- `woy-relay` is a command you put on PATH. Its one argument is the hex-encoded UTF-8 JSON `{"agent", "ref", "choice", "title", "followup", "pane"}`, with `pane` the herdr pane of the session that added the item. It exits 0 only once the other agent has the answer. A press waits for it, up to a minute.
 
 ## TUI keys
 

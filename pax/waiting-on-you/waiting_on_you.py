@@ -11,7 +11,7 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, Required, TypedDict
 
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, AgentCapability
@@ -51,6 +51,17 @@ _RULE = (
     "instead of checking and calling `waiting_on_you_resolve` yourself.\n"
     "This rule holds over any instruction that sends every question to `ask_user`."
 )
+
+
+class _RouteArgs(TypedDict, total=False):
+    agent: Required[str]
+    ref: Required[str]
+    followups: dict[str, str]
+
+
+class _Route(Protocol):
+    @property
+    def agent(self) -> str: ...
 
 
 class _WaitingItem(Protocol):
@@ -104,12 +115,14 @@ class _WatchPoller(Protocol):
 
 class _StoreModule(Protocol):
     TITLE: str
+    ROUTE_ERROR: str
     WatchEnd: Callable[..., _WatchEnd]
     WatchPoller: Callable[[Callable[[_WaitingItem], _WatchEnd | None]], _WatchPoller]
 
     def clean_text(self, value: object) -> str | None: ...
     def clean_texts(self, value: object) -> tuple[str, ...] | None: ...
     def clean_exit_codes(self, value: object) -> tuple[int, ...] | None: ...
+    def clean_route(self, value: object, options: tuple[str, ...] | None) -> _Route | None: ...
     def watch_status_line(self, item: _WaitingItem) -> str | None: ...
     def state_file_path(self) -> Path: ...
     def record_pane_session(
@@ -132,6 +145,7 @@ class _StoreModule(Protocol):
         watch: str | None = None,
         dismiss_on: tuple[int, ...] | None = None,
         watch_owner: str | None = None,
+        route: _Route | None = None,
     ) -> _WaitingItem: ...
     def resolve_item(self, item_id: str) -> _WaitingItem | None: ...
     def resolve_conversation_items(self, conversation_id: str) -> int: ...
@@ -346,14 +360,16 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
             text_answer: bool = False,
             watch: str | None = None,
             dismiss_on: list[int] | None = None,
+            route: _RouteArgs | None = None,
         ) -> str:
             """Put an action or question for the user on the "Waiting on you" list, then keep working.
 
             Use for anything you need from the user that does not block your next step: run a command,
             approve or merge something, plug in a device, pick between options, or give a value.
             Never ask for a secret: the answer lands in the transcript.
-            With watch, the item clears itself when that background command ends. A message on your next turn
-            tells you how a watch ended, or that the user dismissed an item without answering.
+            With watch, the item clears itself when that background command ends. With route, a pressed option
+            with no note goes straight to the agent the route names. A message on your next turn tells you how a
+            watch ended, that the user dismissed an item without answering, or that an answer went through its route.
 
             Args:
                 title: The action or question, one line. Example: "Plug in the SD card".
@@ -366,6 +382,9 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 dismiss_on: The exit codes of the watched command that clear the item. Omit to clear on any exit.
                     Another exit code leaves the item open, marked with that code; a killed command leaves it
                     open, marked stopped.
+                route: Where a pressed option goes without you: the herdr agent that asked (`agent`), its own
+                    text for the ask (`ref`), and optionally, per option, the instruction it gets with that answer
+                    (`followups`). Needs options. Leave it out when the answer needs your judgment.
             """
             cleaned_options = _STORE.clean_texts(options) if options is not None else None
             status_path: Path | None = None
@@ -383,6 +402,9 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 return "Not added: dismiss_on must be a non-empty list of exit codes 0-255."
             if codes is not None and status_path is None:
                 return "Not added: dismiss_on needs watch."
+            cleaned_route = _STORE.clean_route(route, cleaned_options)
+            if route is not None and cleaned_route is None:
+                return f"Not added: {_STORE.ROUTE_ERROR}."
             poller = self._ensure_watch_poller() if status_path is not None else None
             item = _STORE.add_item(
                 title=title,
@@ -397,6 +419,7 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 watch=str(status_path) if status_path is not None else None,
                 dismiss_on=codes,
                 watch_owner=poller.owner_id if poller is not None else None,
+                route=cleaned_route,
             )
             self._refresh_cache()
             if poller is not None:

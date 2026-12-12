@@ -298,6 +298,87 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertIn("pane report-metadata w1:p1 --source waiting-on-you --clear-token waiting_on_you", logged)
         self.assertTrue(any(line.startswith("agent prompt w1:p1 The user marked done") for line in logged))
 
+    def _fake_relay(self, rc: int = 0, stderr: str = "") -> Path:
+        """Puts a woy-relay on PATH that records its one argument and exits with rc."""
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        log = self.tmp / "relay.log"
+        relay = bin_dir / "woy-relay"
+        relay.write_text(
+            f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "{log}"\nprintf "%s\\n" "{stderr}" >&2\nexit {rc}\n',
+            encoding="utf-8",
+        )
+        relay.chmod(relay.stat().st_mode | stat.S_IXUSR)
+        os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+        return log
+
+    def _routed(self, title: str = "Enqueue #42?") -> store.WaitingItem:
+        route = store.clean_route(
+            {"agent": "gates-mgr", "ref": "enqueue #42?", "followups": {"yes": "Enqueue it.", "maybe": "dropped"}},
+            ("yes", "no"),
+        )
+        return store.add_item(title=title, options=("yes", "no"), conversation_id="conv-r", route=route)
+
+    def test_routed_press_goes_through_woy_relay_and_leaves_a_notice(self) -> None:
+        log = self._fake_relay()
+        item = self._routed('Enqueue #42 "now"? $(rm -rf ~)')
+        self.assertEqual(store.list_items(conversation_id="conv-r")[0].route, item.route)
+
+        _, _, mode = store.answer_item(item.id, choice="yes")
+        self.assertEqual(mode, "relayed to gates-mgr")
+        self.assertEqual(json.loads(bytes.fromhex(log.read_text(encoding="utf-8").strip())), {
+            "agent": "gates-mgr",
+            "ref": "enqueue #42?",
+            "choice": "yes",
+            "title": 'Enqueue #42 "now"? $(rm -rf ~)',
+            "followup": "Enqueue it.",
+            "pane": "w1:p1",
+        })
+        self.assertEqual(store.list_items(conversation_id="conv-r"), [])
+        self.assertEqual(store.drain_pending_answers(conversation_id="conv-r"), [])
+        self.assertEqual(
+            [n.text for n in store.drain_notices(conversation_id="conv-r")],
+            [f'The user picked "yes" on the "Waiting on you" pane: Enqueue #42 "now"? $(rm -rf ~) [{item.id}]; '
+             "woy-relay delivered it to gates-mgr"],
+        )
+
+    def test_routed_item_answered_otherwise_is_delivered_with_the_reason(self) -> None:
+        log = self._fake_relay(rc=3, stderr="herdr-send: gates-mgr took the message but started no turn")
+        cases = [
+            ({"choice": "yes", "note": "after CI"}, "the user added a note or an image"),
+            ({"note": "ask me tomorrow", "note_alone": True}, "the user answered with a note alone"),
+            ({"choice": "no"}, "woy-relay failed: herdr-send: gates-mgr took the message but started no turn"),
+        ]
+        for kwargs, why in cases:
+            item = self._routed()
+            _, message, mode = store.answer_item(item.id, **kwargs)
+            self.assertEqual(mode, "queued")
+            self.assertEqual(message.splitlines()[-1], f"Routed to gates-mgr, not relayed: {why}.")
+            self.assertEqual([a.text for a in store.drain_pending_answers(conversation_id="conv-r")], [message])
+        self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
+
+        os.environ["PATH"] = "/nonexistent"
+        item = self._routed()
+        _, message, _ = store.answer_item(item.id, choice="yes")
+        self.assertTrue(message.endswith("Routed to gates-mgr, not relayed: woy-relay is not on PATH."))
+
+    def test_mcp_add_takes_a_route_with_options_only(self) -> None:
+        for args in (
+            {"title": "X", "route": {"agent": "gates-mgr", "ref": "r"}},
+            {"title": "X", "options": ["a"], "route": {"agent": " ", "ref": "r"}},
+            {"title": "X", "options": ["a"], "route": "gates-mgr"},
+        ):
+            result = mcp_server.handle_tool_call("add", args)
+            self.assertTrue(result.get("isError"), args)
+            self.assertEqual(result["content"], [{"type": "text", "text": store.ROUTE_ERROR}])
+        added = mcp_server.handle_tool_call(
+            "add",
+            {"title": "X", "options": ["a", "b"], "route": {"agent": "gates-mgr", "ref": "r", "followups": {"b": "go"}}},
+        )
+        self.assertNotIn("isError", added)
+        [item] = store.list_items(all_panes=True)
+        self.assertEqual(item.route, store.Route(agent="gates-mgr", ref="r", followups=(("b", "go"),)))
+
     def test_popup_cli_subcommands(self) -> None:
         item = store.add_item(
             title="Pick deploy target",

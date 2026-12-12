@@ -503,6 +503,31 @@ class PaxWaitingOnYouTest(unittest.TestCase):
         assert plugin._watch_poller is not None
         plugin._watch_poller.poll()  # type: ignore[attr-defined]
 
+    def test_routed_add_and_a_routed_answer_goes_through_woy_relay(self) -> None:
+        plugin, received = self._plugin()
+        add_fn = self._tool(plugin, "waiting_on_you_add")
+        self.assertIn("Not added", add_fn(title="X", route={"agent": "gates-mgr", "ref": "r"}))
+        added = add_fn(title="Enqueue #42?", options=["yes", "no"], route={"agent": "gates-mgr", "ref": "enqueue #42?"})
+        item_id = added.split("Added as ")[1].split(".")[0]
+
+        log = self.tmp / "relay.log"
+        relay = self.tmp / "bin" / "woy-relay"
+        relay.parent.mkdir()
+        relay.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$1" > "{log}"\n', encoding="utf-8")
+        relay.chmod(0o755)
+        os.environ["PATH"] = f"{relay.parent}:{os.environ.get('PATH', '')}"
+
+        cmd = plugin.get_commands()[0]
+        self.assertEqual(cmd.handler(["answer", item_id, "--choice", "yes"]), f"Answered [{item_id}].")
+        self.assertEqual(received, [])
+        payload = json.loads(bytes.fromhex(log.read_text(encoding="utf-8").strip()))
+        self.assertEqual((payload["agent"], payload["choice"], payload["pane"]), ("gates-mgr", "yes", "w1:p5"))
+        self.assertEqual(
+            [n.text for n in store.drain_notices(conversation_id="pax-conv-1")],
+            [f'The user picked "yes" on the "Waiting on you" pane: Enqueue #42? [{item_id}]; '
+             "woy-relay delivered it to gates-mgr"],
+        )
+
     def test_watch_clears_item_and_the_notice_rides_the_next_request(self) -> None:
         plugin, received = self._plugin()
         add_fn = self._tool(plugin, "waiting_on_you_add")

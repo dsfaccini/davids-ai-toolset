@@ -1,3 +1,11 @@
+// Where a pressed option goes without the agent: the herdr agent that asked, its
+// own text for the ask, and per option the instruction sent with that answer.
+export type Route = {
+  agent: string
+  ref: string
+  followups?: Record<string, string>
+}
+
 export type WaitingItem = {
   id: string
   title: string
@@ -11,6 +19,7 @@ export type WaitingItem = {
   dismissOn?: number[]
   // How the watch ended when it left the item on the pane: "exited 3", "stopped".
   watchEnded?: string
+  route?: Route
 }
 
 declare module 'claude-code' {

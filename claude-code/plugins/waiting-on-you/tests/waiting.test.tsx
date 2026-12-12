@@ -1,4 +1,4 @@
-import type { Origin } from 'claude-code'
+import type { Origin, ToolCallResult } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
@@ -42,14 +42,17 @@ const engine = (
     sessionId = 'session-1',
     messages = [],
     drops = () => false,
+    relays = (): ToolCallResult => ({ result: { stdout: 'gates-mgr status=working via=session-syncer:started', stderr: '' } }),
   }: {
     stored?: Map<string, unknown>
     sessionId?: string
     messages?: TestMessage[]
     drops?: (text: string) => boolean
+    relays?: () => ToolCallResult
   } = {},
 ) => {
   const submitted: string[] = []
+  const commands: string[] = []
   const contexts: (readonly string[])[] = []
   const opened: string[] = []
   const closed: string[] = []
@@ -89,8 +92,25 @@ const engine = (
   on('session.id', () => ({ value: sessionId }))
   on('session.messages', () => ({ value: messages }))
   on('clock.now', () => ({ value: 10_000_000_000 }))
+  on('agent.call', (_, e) => {
+    commands.push(e.tool === 'Bash' && typeof e.input.command === 'string' ? e.input.command : `${e.tool}?`)
 
-  return { submitted, contexts, opened, closed, stored }
+    return { value: relays() }
+  })
+
+  return { submitted, contexts, opened, closed, stored, commands }
+}
+
+// The JSON a `woy-relay <hex>` command carries.
+const relayed = (command: string | undefined) => {
+  const hex = /^woy-relay ([0-9a-f]+)$/.exec(command ?? '')?.[1] ?? ''
+  return JSON.parse(new TextDecoder().decode(new Uint8Array((hex.match(/../g) ?? []).map(pair => parseInt(pair, 16)))))
+}
+
+const ROUTE = {
+  agent: 'gates-mgr',
+  ref: 'enqueue #42 by an outside author?',
+  followups: { yes: 'Enqueue #42 with --author-approved.', ignored: 'not an option' },
 }
 
 test('an added item shows in the band and pane; done tells the agent', async ($, on) => {
@@ -603,4 +623,100 @@ test('a transcript replay drops dismissed and watch-cleared items and remembers 
   await pane.unmount()
   const refused = await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_late02', title: 'Late', watch: 'bclr1' })
   expect(refused.text).toBe('task bclr1 already exited 0; add the item without watch if the user still needs to act')
+})
+
+test('a routed option pressed with no note goes through woy-relay; the agent reads it beside its next prompt', async ($, on) => {
+  const { submitted, contexts, commands, stored } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_route1',
+    title: 'Enqueue #42 "now"? $(rm -rf ~)',
+    options: ['yes', 'no'],
+    route: ROUTE,
+  })
+
+  const pane = await mountPane($)
+  await pane.press({ key: 'route1-0' })
+  expect(submitted).toEqual([])
+  expect(commands.length).toBe(1)
+  expect(commands[0]).toMatch(/^woy-relay [0-9a-f]+$/)
+  expect(relayed(commands[0])).toEqual({
+    agent: 'gates-mgr',
+    ref: 'enqueue #42 by an outside author?',
+    choice: 'yes',
+    title: 'Enqueue #42 "now"? $(rm -rf ~)',
+    followup: 'Enqueue #42 with --author-approved.',
+  })
+  expect((await pane.find({ type: 'Text' }))?.text).toBe('Nothing waiting on you.')
+  await pane.unmount()
+
+  await $.prompt.submit({ text: 'next thing', wait: false, origin: { kind: 'composer' } })
+  expect(contexts).toEqual([
+    [
+      'waiting-on-you: the user picked "yes" on the item "Enqueue #42 "now"? $(rm -rf ~)" [route1]; woy-relay delivered it to gates-mgr.',
+    ],
+  ])
+  expect(stored.get('dismissed:session-1')).toEqual({ savedAt: 10_000_000_000, ids: ['route1'] })
+})
+
+test('a routed item answered with a note, a note alone, or a failed or refused relay comes as a prompt saying why', async ($, on) => {
+  const outcomes: ToolCallResult[] = [
+    { isError: true, result: 'Exit code 3', text: 'Exit code 3\nherdr-send: gates-mgr took the message but started no turn' },
+    { deny: 'auto mode blocked it' },
+  ]
+  const { submitted, commands } = engine(on, { relays: () => outcomes.shift() ?? { deny: 'no outcome left' } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const add = (id: string) =>
+    $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: `toolu_${id}`, title: id, options: ['yes', 'no'], route: ROUTE })
+  for (const id of ['note01', 'alone1', 'fail01', 'deny01']) {
+    await add(id)
+  }
+
+  const pane = await mountPane($)
+  await pane.input({ key: 'note-note01', text: 'only after CI', kind: 'change' })
+  await pane.press({ key: 'note01-0' })
+  await pane.input({ key: 'note-alone1', text: 'ask me tomorrow' })
+  await pane.press({ key: 'fail01-1' })
+  await pane.press({ key: 'deny01-0' })
+  await pane.unmount()
+
+  expect(commands.length).toBe(2)
+  expect(relayed(commands[0]).followup).toBeUndefined()
+  expect(submitted).toEqual([
+    'The user picked "yes" on the "Waiting on you" pane: note01 [note01]\nNote: only after CI\nRouted to gates-mgr, not relayed: the user added a note.',
+    'The user replied on the "Waiting on you" pane: alone1 [alone1]\nask me tomorrow\nRouted to gates-mgr, not relayed: the user answered with a note alone.',
+    'The user picked "no" on the "Waiting on you" pane: fail01 [fail01]\nRouted to gates-mgr, not relayed: woy-relay failed: herdr-send: gates-mgr took the message but started no turn.',
+    'The user picked "yes" on the "Waiting on you" pane: deny01 [deny01]\nRouted to gates-mgr, not relayed: the woy-relay call was refused: auto mode blocked it.',
+  ])
+})
+
+test('add refuses a route without options, an agent or a ref', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  for (const [input, id] of [
+    [{ route: ROUTE }, 'nopt01'],
+    [{ options: ['a'], route: { ref: 'x' } }, 'noag01'],
+    [{ options: ['a'], route: { agent: 'gates-mgr', ref: ' ' } }, 'noref1'],
+  ] as const) {
+    const refused = await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: `toolu_${id}`, title: 'Merge', ...input })
+    expect(refused.text).toBe('route needs options, and an agent and a ref that are not empty')
+  }
+})
+
+test('a transcript replay keeps a routed item routed and drops a relayed one', async ($, on) => {
+  const stored = new Map<string, unknown>([['dismissed:session-1', { savedAt: 9_999_000_000, ids: ['sent01'] }]])
+  const add = (id: string) => ({
+    tool_use_id: `toolu_0000${id}`,
+    tool: 'mcp__waiting-on-you__add',
+    input: { title: id, options: ['yes', 'no'], route: ROUTE },
+  })
+  const { commands } = engine(on, { stored, messages: [{ role: 'assistant', text: '', toolUses: [add('sent01'), add('open01')] }] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: /^sent01$/ })).toBeUndefined()
+  await pane.press({ key: 'open01-1' })
+  await pane.unmount()
+  expect(relayed(commands[0])).toMatchObject({ agent: 'gates-mgr', choice: 'no' })
 })
