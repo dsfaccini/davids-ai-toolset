@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, Required, TypedDict
 
@@ -545,7 +545,7 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
         )
         return f"{len(items)} waiting on you: {title} ({hint})"
 
-    def _woy_command(self, args: list[str]) -> str:
+    def _woy_command(self, args: list[str]) -> str | Awaitable[str]:
         if not args or args[0] == "list":
             items = self._refresh_cache()
             if not items:
@@ -595,21 +595,29 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                     note_parts.append(tok)
                     i += 1
             note = " ".join(note_parts).strip() or None
-            try:
-                answered, _, _ = _STORE.answer_item(
-                    item_id,
-                    choice=choice,
-                    note=note,
-                    note_alone=note_alone,
-                    images=tuple(image_paths),
-                )
-            except (KeyError, ValueError) as exc:
-                raise ValueError(str(exc)) from exc
-            self._refresh_cache()
-            self._deliver_pending()
-            return f"Answered [{answered.id}]."
+            return self._answer(item_id, choice=choice, note=note, note_alone=note_alone, images=tuple(image_paths))
 
         raise ValueError("Usage: /woy [list | answer <id> [--choice C] [--note N] [--image PATH] [--reply] | resolve <id>]")
+
+    async def _answer(
+        self,
+        item_id: str,
+        *,
+        choice: str | None,
+        note: str | None,
+        note_alone: bool,
+        images: tuple[str, ...],
+    ) -> str:
+        """Answer off the event loop: a routed answer waits on woy-relay for up to a minute."""
+        try:
+            answered, _, _ = await asyncio.to_thread(
+                _STORE.answer_item, item_id, choice=choice, note=note, note_alone=note_alone, images=images
+            )
+        except (KeyError, ValueError) as exc:
+            raise ValueError(str(exc)) from exc
+        self._refresh_cache()
+        self._deliver_pending()
+        return f"Answered [{answered.id}]."
 
     async def on_session_start(self, event: SessionStart) -> None:
         _STORE.record_pane_session(self._pane_id(), self._conversation_id(), str(self.host.workspace))

@@ -346,8 +346,12 @@ class WaitingOnYouTest(unittest.TestCase):
         log = self._fake_relay(rc=3, stderr="herdr-send: gates-mgr took the message but started no turn")
         cases = [
             ({"choice": "yes", "note": "after CI"}, "the user added a note or an image"),
-            ({"note": "ask me tomorrow", "note_alone": True}, "the user answered with a note alone"),
-            ({"choice": "no"}, "woy-relay failed: herdr-send: gates-mgr took the message but started no turn"),
+            ({"note": "ask me tomorrow", "note_alone": True}, "the user answered without picking an option"),
+            ({}, "the user answered without picking an option"),
+            (
+                {"choice": "no"},
+                "woy-relay exited 3, delivery unconfirmed: herdr-send: gates-mgr took the message but started no turn",
+            ),
         ]
         for kwargs, why in cases:
             item = self._routed()
@@ -361,6 +365,30 @@ class WaitingOnYouTest(unittest.TestCase):
         item = self._routed()
         _, message, _ = store.answer_item(item.id, choice="yes")
         self.assertTrue(message.endswith("Routed to gates-mgr, not relayed: woy-relay is not on PATH."))
+
+    def test_an_interrupted_relay_still_delivers_the_answer(self) -> None:
+        item = self._routed()
+        with mock.patch.object(store, "_relay", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            store.answer_item(item.id, choice="yes")
+        [pending] = store.drain_pending_answers(conversation_id="conv-r")
+        self.assertTrue(pending.text.endswith(
+            "Routed to gates-mgr, not relayed: the relay was interrupted (KeyboardInterrupt), delivery unconfirmed."
+        ))
+
+    def test_a_relay_timeout_stops_woy_relay_and_its_children(self) -> None:
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        late = self.tmp / "late"
+        relay = bin_dir / "woy-relay"
+        relay.write_text(f'#!/usr/bin/env bash\n(sleep 2; touch "{late}") &\nsleep 30\n', encoding="utf-8")
+        relay.chmod(0o755)
+        os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+        item = self._routed()
+        with mock.patch.object(store, "RELAY_TIMEOUT_SECONDS", 1):
+            _, message, _ = store.answer_item(item.id, choice="yes")
+        self.assertTrue(message.endswith("not relayed: woy-relay timed out after 1 s, delivery unconfirmed."))
+        time.sleep(2.5)
+        self.assertFalse(late.exists())
 
     def test_mcp_add_takes_a_route_with_options_only(self) -> None:
         for args in (

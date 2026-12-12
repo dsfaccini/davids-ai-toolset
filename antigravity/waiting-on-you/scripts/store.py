@@ -687,10 +687,16 @@ def _send_herdr_prompt(pane_id: str, text: str) -> bool:
         return False
 
 
+RELAY_TIMEOUT_SECONDS = 60
+
+
 def _relay(item: WaitingItem, route: Route, choice: str) -> str | None:
     """Send a pressed option to the agent the route names, through a `woy-relay` command on PATH that confirms
     delivery. The payload goes hex-encoded as one argument, with no shell. None once woy-relay exited 0; otherwise
-    why the answer goes to the item's own agent instead."""
+    why the answer goes to the item's own agent instead.
+
+    woy-relay runs in its own process group, so a timeout or an interruption stops the herdr-send under it too.
+    """
     relay = shutil.which("woy-relay")
     if relay is None:
         return "woy-relay is not on PATH"
@@ -703,15 +709,28 @@ def _relay(item: WaitingItem, route: Route, choice: str) -> str | None:
         "pane": item.pane_id,
     }
     try:
-        proc = subprocess.run(
-            [relay, json.dumps(payload).encode().hex()], capture_output=True, text=True, timeout=60, check=False
+        proc = subprocess.Popen(
+            [relay, json.dumps(payload).encode().hex()],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return f"woy-relay failed: {exc}"
+    except OSError as exc:
+        return f"woy-relay did not start: {exc}"
+    try:
+        _, err = proc.communicate(timeout=RELAY_TIMEOUT_SECONDS)
+    except BaseException as exc:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return f"woy-relay timed out after {RELAY_TIMEOUT_SECONDS} s, delivery unconfirmed"
+        raise
     if proc.returncode == 0:
         return None
-    lines = [line for line in proc.stderr.splitlines() if line.strip()]
-    return f"woy-relay failed: {lines[-1].strip() if lines else f'exit {proc.returncode}'}"
+    lines = [line.strip() for line in err.decode(errors="replace").splitlines() if line.strip()]
+    return f"woy-relay exited {proc.returncode}, delivery unconfirmed: {lines[-1] if lines else 'no output'}"
 
 
 def _pending_answer(item: WaitingItem, text: str, now: float, images: tuple[str, ...]) -> PendingAnswer:
@@ -774,7 +793,7 @@ def answer_item(
         state.items = remaining
         if target.route is not None:
             if cleaned_choice is None:
-                why = "the user answered with a note alone"
+                why = "the user answered without picking an option"
             elif clean_text(note) is not None or cleaned_images:
                 why = "the user added a note or an image"
         if target.route is None or why is not None:
@@ -788,7 +807,15 @@ def answer_item(
     sync_herdr_pane(target.pane_id, open_count)
 
     if target.route is not None and cleaned_choice is not None and why is None:
-        why = _relay(target, target.route, cleaned_choice)
+        # The item is already off the list: whatever stops the relay, the answer goes to the item's agent.
+        interrupted: BaseException | None = None
+        try:
+            why = _relay(target, target.route, cleaned_choice)
+        except Exception as exc:
+            why = f"the relay failed ({type(exc).__name__}), delivery unconfirmed"
+        except BaseException as exc:
+            interrupted = exc
+            why = f"the relay was interrupted ({type(exc).__name__}), delivery unconfirmed"
         with _locked_state() as (path, state):
             if why is None:
                 _queue_notice(
@@ -802,6 +829,8 @@ def answer_item(
                 message = f"{message}\nRouted to {target.route.agent}, not relayed: {why}."
                 state.pending_answers.append(_pending_answer(target, message, time.time(), cleaned_images))
             _save_unlocked(path, state)
+        if interrupted is not None:
+            raise interrupted
         if why is None:
             return target, message, f"relayed to {target.route.agent}"
 

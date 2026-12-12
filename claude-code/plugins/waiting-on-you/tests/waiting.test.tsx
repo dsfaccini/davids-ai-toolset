@@ -664,12 +664,13 @@ test('a routed item answered with a note, a note alone, or a failed or refused r
   const outcomes: ToolCallResult[] = [
     { isError: true, result: 'Exit code 3', text: 'Exit code 3\nherdr-send: gates-mgr took the message but started no turn' },
     { deny: 'auto mode blocked it' },
+    { result: { stdout: '', stderr: '', backgroundTaskId: 'b123', timedOutAfterMs: 60_000 } },
   ]
   const { submitted, commands } = engine(on, { relays: () => outcomes.shift() ?? { deny: 'no outcome left' } })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const add = (id: string) =>
     $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: `toolu_${id}`, title: id, options: ['yes', 'no'], route: ROUTE })
-  for (const id of ['note01', 'alone1', 'fail01', 'deny01']) {
+  for (const id of ['note01', 'alone1', 'fail01', 'deny01', 'bkgd01']) {
     await add(id)
   }
 
@@ -679,15 +680,17 @@ test('a routed item answered with a note, a note alone, or a failed or refused r
   await pane.input({ key: 'note-alone1', text: 'ask me tomorrow' })
   await pane.press({ key: 'fail01-1' })
   await pane.press({ key: 'deny01-0' })
+  await pane.press({ key: 'bkgd01-0' })
   await pane.unmount()
 
-  expect(commands.length).toBe(2)
+  expect(commands.length).toBe(3)
   expect(relayed(commands[0]).followup).toBeUndefined()
   expect(submitted).toEqual([
     'The user picked "yes" on the "Waiting on you" pane: note01 [note01]\nNote: only after CI\nRouted to gates-mgr, not relayed: the user added a note.',
-    'The user replied on the "Waiting on you" pane: alone1 [alone1]\nask me tomorrow\nRouted to gates-mgr, not relayed: the user answered with a note alone.',
-    'The user picked "no" on the "Waiting on you" pane: fail01 [fail01]\nRouted to gates-mgr, not relayed: woy-relay failed: herdr-send: gates-mgr took the message but started no turn.',
+    'The user replied on the "Waiting on you" pane: alone1 [alone1]\nask me tomorrow\nRouted to gates-mgr, not relayed: the user answered without picking an option.',
+    'The user picked "no" on the "Waiting on you" pane: fail01 [fail01]\nRouted to gates-mgr, not relayed: woy-relay exited 3, delivery unconfirmed: herdr-send: gates-mgr took the message but started no turn.',
     'The user picked "yes" on the "Waiting on you" pane: deny01 [deny01]\nRouted to gates-mgr, not relayed: the woy-relay call was refused: auto mode blocked it.',
+    'The user picked "yes" on the "Waiting on you" pane: bkgd01 [bkgd01]\nRouted to gates-mgr, not relayed: woy-relay moved to the background before it finished, delivery unconfirmed.',
   ])
 })
 
@@ -704,8 +707,8 @@ test('add refuses a route without options, an agent or a ref', async ($, on) => 
   }
 })
 
-test('a transcript replay keeps a routed item routed and drops a relayed one', async ($, on) => {
-  const stored = new Map<string, unknown>([['dismissed:session-1', { savedAt: 9_999_000_000, ids: ['sent01'] }]])
+test('a transcript replay keeps a routed item routed and drops one relayed under an earlier session id', async ($, on) => {
+  const stored = new Map<string, unknown>([['dismissed:session-0', { savedAt: 9_999_000_000, ids: ['sent01'] }]])
   const add = (id: string) => ({
     tool_use_id: `toolu_0000${id}`,
     tool: 'mcp__waiting-on-you__add',
@@ -716,6 +719,7 @@ test('a transcript replay keeps a routed item routed and drops a relayed one', a
 
   const pane = await mountPane($)
   expect(await pane.find({ type: 'Text', text: /^sent01$/ })).toBeUndefined()
+  expect((await pane.find({ type: 'Text', text: /goes straight/ }))?.text).toBe('a pick with no note goes straight to gates-mgr')
   await pane.press({ key: 'open01-1' })
   await pane.unmount()
   expect(relayed(commands[0])).toMatchObject({ agent: 'gates-mgr', choice: 'no' })

@@ -33,8 +33,8 @@ const SAVED_FOR_MS = 30 * 24 * 60 * 60 * 1000
 
 const savedKey = async ($: EngineInterface) => `items:${await $.session.id()}`
 // The ids of the items the user dismissed, or answered through a relay, in a
-// session. Neither leaves a line in the transcript, so a resume that replays the
-// transcript reads these.
+// session. Neither leaves a line in the transcript, so a resume that replays a
+// transcript reads these, every session's.
 const dismissedKey = async ($: EngineInterface) => `dismissed:${await $.session.id()}`
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -352,6 +352,8 @@ const hex = (value: string): string =>
 const lastLine = (value: string | undefined): string =>
   (value ?? '').trim().split('\n').filter(line => line.trim() !== '').pop() ?? 'no output'
 
+const exitCode = (value: string | undefined): string => /Exit code (\d+)/.exec(value ?? '')?.[1] ?? 'non-zero'
+
 // Sends a pressed option to the agent the route names, through a `woy-relay`
 // command on PATH that confirms delivery. The payload goes hex-encoded, so no
 // title or option reaches a shell. Undefined once woy-relay exited 0; otherwise
@@ -367,11 +369,15 @@ const relay = async ($: EngineInterface, item: WaitingItem, route: Route, choice
         timeout: 60_000,
       },
     })
+    // A command still running at its timeout, or when a message waits for the
+    // model, moves to the background and answers at once, before woy-relay exits.
     return ran.deny !== undefined
       ? `the woy-relay call was refused: ${ran.deny}`
       : ran.isError === true
-        ? `woy-relay failed: ${lastLine(ran.text)}`
-        : undefined
+        ? `woy-relay exited ${exitCode(ran.text)}, delivery unconfirmed: ${lastLine(ran.text)}`
+        : isRecord(ran.result) && ran.result.backgroundTaskId !== undefined
+          ? 'woy-relay moved to the background before it finished, delivery unconfirmed'
+          : undefined
   } catch (error) {
     return `the woy-relay call was refused: ${error instanceof Error ? error.message : String(error)}`
   }
@@ -390,7 +396,7 @@ const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, ty
     route === undefined
       ? undefined
       : choice === undefined
-        ? 'the user answered with a note alone'
+        ? 'the user answered without picking an option'
         : note !== undefined
           ? 'the user added a note'
           : await relay($, item, route, choice)
@@ -426,18 +432,19 @@ const dismiss = async ($: EngineInterface, item: WaitingItem) => {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const now = await $.clock.now()
+    // Every session's, since a session continued under a new id replays the old transcript.
+    const dismissed = new Set<string>()
     for (const key of await $.store.keys()) {
-      if (
-        (key.startsWith('items:') || key.startsWith('dismissed:')) &&
-        now - savedAt(await $.store.get(key)) > SAVED_FOR_MS
-      ) {
+      const value = await $.store.get(key)
+      if ((key.startsWith('items:') || key.startsWith('dismissed:')) && now - savedAt(value) > SAVED_FOR_MS) {
         await $.store.delete(key)
+      } else if (key.startsWith('dismissed:')) {
+        savedIds(value).forEach(id => dismissed.add(id))
       }
     }
     if ((await read($, items)).length === 0) {
       const key = await savedKey($)
       const fromStore = savedItems(await $.store.get(key))
-      const dismissed = new Set(savedIds(await $.store.get(await dismissedKey($))))
       const restored = (
         fromStore.length > 0
           ? fromStore
@@ -692,6 +699,7 @@ export const register: Register = on => {
             )}
             {item.unblocks !== undefined && <Text dimColor>unblocks: {item.unblocks}</Text>}
             {item.watch !== undefined && <Text dimColor>{watchLine(item)}</Text>}
+            {item.route !== undefined && <Text dimColor>a pick with no note goes straight to {item.route.agent}</Text>}
             {confirming.includes(item.id) && (
               <Box flexWrap="wrap" columnGap={1}>
                 <Text>Dismiss without answering? The agent reads it on its next turn.</Text>

@@ -59,9 +59,10 @@ The plugin runs no watched command: the agent starts the task with its own `run_
 
 An answer can go straight to another agent. `add` takes `route` on an item with options: `agent`, the herdr agent that asked; `ref`, that agent's own text for the ask; optional `followups`, the instruction sent with each option.
 
+- The TUI names that agent under a routed item.
 - A pressed option with no note or image runs `woy-relay <hex>` from the TUI's process (or `/woy` in Pax), with no shell. Exit 0: the item is gone, nothing is sent to the agent that added it, and it reads that the answer went through its route in a system message on its next turn.
-- A note, an image, a note alone, a `woy-relay` that exits non-zero, or no `woy-relay` on PATH: the answer is delivered as without a route, with a line saying why it was not relayed.
-- `woy-relay` is a command you put on PATH. Its one argument is the hex-encoded UTF-8 JSON `{"agent", "ref", "choice", "title", "followup", "pane"}`, with `pane` the herdr pane of the session that added the item. It exits 0 only once the other agent has the answer. A press waits for it, up to a minute.
+- A note, an image, no option, a `woy-relay` that exits non-zero or runs past a minute, an interrupted relay, or no `woy-relay` on PATH: the answer is delivered as without a route, with a line saying why it was not relayed. A non-zero exit or a timeout can come after the other agent got the answer, so that line says delivery is unconfirmed.
+- `woy-relay` is a command you put on PATH. Its one argument is the hex-encoded UTF-8 JSON `{"agent", "ref", "choice", "title", "followup", "pane"}`, with `pane` the herdr pane of the session that added the item. It exits 0 only once the other agent has the answer. A press waits for it, up to a minute, and a timeout stops it with everything it started. The TUI drops the keys typed while it waits.
 
 ## TUI keys
 

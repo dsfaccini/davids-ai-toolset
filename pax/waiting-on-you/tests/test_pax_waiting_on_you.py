@@ -378,7 +378,9 @@ class PaxWaitingOnYouTest(unittest.TestCase):
 
         img = self.tmp / "env.png"
         img.write_bytes(b"\x89PNG\r\n\x1a\nenv")
-        answered = cmd.handler(["answer", item.id, "--choice", "staging", "--note", "looks safe", "--image", str(img)])
+        answered = asyncio.run(
+            cmd.handler(["answer", item.id, "--choice", "staging", "--note", "looks safe", "--image", str(img)])
+        )
         self.assertEqual(answered, f"Answered [{item.id}].")
         self.assertEqual(len(received), 1)
         self.assertIn('The user picked "staging"', received[0][0])
@@ -518,7 +520,7 @@ class PaxWaitingOnYouTest(unittest.TestCase):
         os.environ["PATH"] = f"{relay.parent}:{os.environ.get('PATH', '')}"
 
         cmd = plugin.get_commands()[0]
-        self.assertEqual(cmd.handler(["answer", item_id, "--choice", "yes"]), f"Answered [{item_id}].")
+        self.assertEqual(asyncio.run(cmd.handler(["answer", item_id, "--choice", "yes"])), f"Answered [{item_id}].")
         self.assertEqual(received, [])
         payload = json.loads(bytes.fromhex(log.read_text(encoding="utf-8").strip()))
         self.assertEqual((payload["agent"], payload["choice"], payload["pane"]), ("gates-mgr", "yes", "w1:p5"))

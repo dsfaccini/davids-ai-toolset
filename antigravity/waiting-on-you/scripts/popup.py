@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import curses
 import os
 import secrets
@@ -280,6 +281,9 @@ def _draw_tui(
     if watch_line is not None and y < max_body_y:
         y += 1
         put_wrapped(watch_line, curses.A_DIM)
+    if current.route is not None and y < max_body_y:
+        y += 1
+        put_wrapped(f"a pick with no note goes straight to {current.route.agent}", curses.A_DIM)
 
     if y < max_body_y:
         y += 1
@@ -315,6 +319,29 @@ def _draw_tui(
     except curses.error:
         pass
     stdscr.refresh()
+
+
+def _answer(
+    stdscr: curses.window,
+    item: store.WaitingItem,
+    *,
+    choice: str | None = None,
+    note: str | None = None,
+    note_alone: bool = False,
+    images: tuple[str, ...] = (),
+) -> tuple[store.WaitingItem, str, str]:
+    """`store.answer_item`, saying so while a routed answer waits on woy-relay, then dropping the keys typed meanwhile,
+    which would otherwise answer whichever item is selected next."""
+    if item.route is not None:
+        height, width = stdscr.getmaxyx()
+        with contextlib.suppress(curses.error):
+            stdscr.addnstr(height - 1, 0, f" Sending to {item.route.agent}…".ljust(width - 1), width - 1, curses.A_DIM)
+            stdscr.refresh()
+    try:
+        return store.answer_item(item.id, choice=choice, note=note, note_alone=note_alone, images=images)
+    finally:
+        with contextlib.suppress(curses.error):
+            curses.flushinp()
 
 
 def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
@@ -414,8 +441,9 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                 if not entered and not item_images:
                     flash = "Answer or image required."
                     continue
-                _, _, mode = store.answer_item(
-                    current.id,
+                _, _, mode = _answer(
+                    stdscr,
+                    current,
                     note=entered or None,
                     note_alone=True,
                     images=tuple(item_images),
@@ -443,8 +471,9 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                 entered = _prompt_line(stdscr, "Reply", "", attached_images=item_images)
                 if entered is None or (not entered and not item_images):
                     continue
-            _, _, mode = store.answer_item(
-                current.id,
+            _, _, mode = _answer(
+                stdscr,
+                current,
                 note=entered or None,
                 note_alone=True,
                 images=tuple(item_images),
@@ -460,8 +489,9 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                 entered = _prompt_line(stdscr, "Answer", notes.get(current.id, ""), attached_images=item_images)
                 if entered is None or (not entered and not item_images):
                     continue
-                _, _, mode = store.answer_item(
-                    current.id,
+                _, _, mode = _answer(
+                    stdscr,
+                    current,
                     note=entered or None,
                     note_alone=True,
                     images=tuple(item_images),
@@ -471,8 +501,9 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                 flash = f"Sent reply [{current.id}] ({mode})."
             elif current.options is not None:
                 choice = current.options[0]
-                _, _, mode = store.answer_item(
-                    current.id,
+                _, _, mode = _answer(
+                    stdscr,
+                    current,
                     choice=choice,
                     note=notes.get(current.id),
                     images=tuple(item_images),
@@ -481,8 +512,9 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                 images.pop(current.id, None)
                 flash = f'Picked "{choice}" [{current.id}] ({mode}).'
             else:
-                _, _, mode = store.answer_item(
-                    current.id,
+                _, _, mode = _answer(
+                    stdscr,
+                    current,
                     note=notes.get(current.id),
                     images=tuple(item_images),
                 )
@@ -495,8 +527,9 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             idx = key - ord("1")
             if idx < len(current.options):
                 choice = current.options[idx]
-                _, _, mode = store.answer_item(
-                    current.id,
+                _, _, mode = _answer(
+                    stdscr,
+                    current,
                     choice=choice,
                     note=notes.get(current.id),
                     images=tuple(images.get(current.id, ())),
