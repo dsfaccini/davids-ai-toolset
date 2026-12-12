@@ -569,7 +569,8 @@ export const register: Register = on => {
     if (e.command !== undefined) {
       return next(e)
     }
-    const asides = [...asideNotes]
+    // Taken now, so an answer pressed while this prompt is under way cannot send them again.
+    const asides = asideNotes.splice(0)
     const notes = [...asides]
     if (e.origin.kind === 'task-notification') {
       const ends = taskEnds(e.text)
@@ -596,13 +597,8 @@ export const register: Register = on => {
     }
     const result = await next(notes.length === 0 ? e : { ...e, context: [...(e.context ?? []), notes.join('\n')] })
     // A dropped prompt reached nobody: its dismissals and relays wait for the next one.
-    if (!('drop' in result)) {
-      for (const note of asides) {
-        const i = asideNotes.indexOf(note)
-        if (i >= 0) {
-          asideNotes.splice(i, 1)
-        }
-      }
+    if ('drop' in result) {
+      asideNotes.unshift(...asides)
     }
 
     return result
