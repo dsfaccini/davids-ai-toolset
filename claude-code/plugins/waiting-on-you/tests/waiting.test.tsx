@@ -724,3 +724,19 @@ test('a transcript replay keeps a routed item routed and drops one relayed under
   await pane.unmount()
   expect(relayed(commands[0])).toMatchObject({ agent: 'gates-mgr', choice: 'no' })
 })
+
+test("an answer's own prompt carries the relays and dismissals made since the last prompt", async ($, on) => {
+  const { submitted } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_sent02', title: 'sent02', options: ['yes'], route: ROUTE })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_next02', title: 'next02', options: ['yes'] })
+
+  const pane = await mountPane($)
+  await pane.press({ key: 'sent02-0' })
+  await pane.press({ key: 'next02-0' })
+  await pane.unmount()
+
+  expect(submitted).toEqual([
+    'The user picked "yes" on the "Waiting on you" pane: next02 [next02]\nwaiting-on-you: the user picked "yes" on the item "sent02" [sent02]; woy-relay delivered it to gates-mgr.',
+  ])
+})

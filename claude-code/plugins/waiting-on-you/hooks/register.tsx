@@ -415,7 +415,13 @@ const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, ty
         : [`The user marked done ${head}`, note && `Note: ${note}`]
       : [`The user picked "${choice}" ${head}`, note && `Note: ${note}`]
   const routed = route && why && `Routed to ${route.agent}, not relayed: ${why}.`
-  await $.prompt.submit({ text: [...lines, routed].filter(line => line).join('\n') })
+  // This plugin's own prompt skips its prompt.submit hook, so the lines waiting for
+  // the next prompt go in its text.
+  const asides = asideNotes.splice(0)
+  const result = await $.prompt.submit({ text: [...lines, routed, ...asides].filter(line => line).join('\n') })
+  if ('drop' in result) {
+    asideNotes.unshift(...asides)
+  }
 }
 
 // Takes an item off without an answer. It starts no turn: the agent reads that
