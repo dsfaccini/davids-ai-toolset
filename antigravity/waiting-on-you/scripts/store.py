@@ -721,13 +721,16 @@ def _relay(item: WaitingItem, route: Route, choice: str) -> str | None:
     try:
         _, err = proc.communicate(timeout=RELAY_TIMEOUT_SECONDS)
     except BaseException as exc:
-        # SIGTERM first, so herdr-send's EXIT trap removes its temp file.
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, sig)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=2)
-                break
+        # SIGTERM first, so herdr-send's EXIT trap removes its temp file; SIGKILL whatever of the group is left.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                proc.poll()
+                os.killpg(proc.pid, 0)
+                time.sleep(0.05)
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
         if isinstance(exc, subprocess.TimeoutExpired):
             return f"woy-relay timed out after {RELAY_TIMEOUT_SECONDS} s, delivery unconfirmed"
         raise

@@ -380,14 +380,16 @@ class WaitingOnYouTest(unittest.TestCase):
         bin_dir.mkdir()
         late = self.tmp / "late"
         relay = bin_dir / "woy-relay"
-        relay.write_text(f'#!/usr/bin/env bash\n(sleep 2; touch "{late}") &\nsleep 30\n', encoding="utf-8")
+        relay.write_text(
+            f'#!/usr/bin/env bash\n(trap "" TERM; sleep 3; touch "{late}") &\nsleep 30\n', encoding="utf-8"
+        )
         relay.chmod(0o755)
         os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
         item = self._routed()
         with mock.patch.object(store, "RELAY_TIMEOUT_SECONDS", 1):
             _, message, _ = store.answer_item(item.id, choice="yes")
         self.assertTrue(message.endswith("not relayed: woy-relay timed out after 1 s, delivery unconfirmed."))
-        time.sleep(2.5)
+        time.sleep(3.5)
         self.assertFalse(late.exists())
 
     def test_mcp_add_takes_a_route_with_options_only(self) -> None:
