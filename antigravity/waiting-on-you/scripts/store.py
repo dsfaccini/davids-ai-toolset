@@ -721,9 +721,13 @@ def _relay(item: WaitingItem, route: Route, choice: str) -> str | None:
     try:
         _, err = proc.communicate(timeout=RELAY_TIMEOUT_SECONDS)
     except BaseException as exc:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+        # SIGTERM first, so herdr-send's EXIT trap removes its temp file.
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, sig)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
+                break
         if isinstance(exc, subprocess.TimeoutExpired):
             return f"woy-relay timed out after {RELAY_TIMEOUT_SECONDS} s, delivery unconfirmed"
         raise
@@ -804,12 +808,11 @@ def answer_item(
         if target.pane_id is not None:
             open_count = count_for_pane(state.items, target.pane_id)
 
-    sync_herdr_pane(target.pane_id, open_count)
-
     if target.route is not None and cleaned_choice is not None and why is None:
         # The item is already off the list: whatever stops the relay, the answer goes to the item's agent.
         interrupted: BaseException | None = None
         try:
+            sync_herdr_pane(target.pane_id, open_count)
             why = _relay(target, target.route, cleaned_choice)
         except Exception as exc:
             why = f"the relay failed ({type(exc).__name__}), delivery unconfirmed"
@@ -834,6 +837,8 @@ def answer_item(
         if interrupted is not None:
             _deliver_if_idle(target, message)
             raise interrupted
+    else:
+        sync_herdr_pane(target.pane_id, open_count)
 
     return target, message, "prompt" if _deliver_if_idle(target, message) else "queued"
 

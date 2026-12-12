@@ -613,6 +613,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # Closing the pane sends SIGHUP. As an exception it lets a routed answer in flight still reach the agent.
     def _exit_on_signal(signum: int, _frame: object) -> None:
+        # A second signal must not cut short the write of the first one's answer.
+        for ignored in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(ignored, signal.SIG_IGN)
         raise SystemExit(128 + signum)
 
     for signum in (signal.SIGHUP, signal.SIGTERM):
