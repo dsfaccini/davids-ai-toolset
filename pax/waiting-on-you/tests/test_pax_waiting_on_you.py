@@ -370,7 +370,6 @@ class PaxWaitingOnYouTest(unittest.TestCase):
             options=("staging", "prod"),
             pane_id="w1:p5",
             conversation_id="pax-conv-1",
-            delivery="queue",
         )
         listed = cmd.handler(["list"])
         self.assertIn(item.id, listed)
@@ -386,7 +385,7 @@ class PaxWaitingOnYouTest(unittest.TestCase):
         self.assertIn('The user picked "staging"', received[0][0])
         self.assertEqual(len(received[0][1]), 1)
 
-        item2 = store.add_item(title="Drop me", pane_id="w1:p5", conversation_id="pax-conv-1", delivery="queue")
+        item2 = store.add_item(title="Drop me", pane_id="w1:p5", conversation_id="pax-conv-1")
         self.assertEqual(cmd.handler(["resolve", item2.id]), f"Resolved [{item2.id}].")
         self.assertEqual(store.list_items(conversation_id="pax-conv-1"), [])
 
@@ -426,7 +425,6 @@ class PaxWaitingOnYouTest(unittest.TestCase):
                     title="Background answer test",
                     pane_id="w1:p5",
                     conversation_id="conv-watch",
-                    delivery="queue",
                 )
                 store.answer_item(item.id, note="all set")
                 # Wait up to 2s for watcher to pick up the queued answer.
@@ -443,7 +441,6 @@ class PaxWaitingOnYouTest(unittest.TestCase):
                     title="To be deleted",
                     pane_id="w1:p5",
                     conversation_id="conv-next",
-                    delivery="queue",
                 )
                 await plugin.on_conversation_deleted(ConversationDeleted(conversation_id="conv-next"))
                 self.assertEqual(store.list_items(conversation_id="conv-next"), [])
@@ -605,7 +602,7 @@ class PaxWaitingOnYouTest(unittest.TestCase):
 
     def test_sub_agent_requests_leave_notices_for_the_main_conversation(self) -> None:
         plugin, _ = self._plugin()
-        item = store.add_item(title="Dismissed", pane_id="w1:p5", conversation_id="pax-conv-1", delivery="queue")
+        item = store.add_item(title="Dismissed", pane_id="w1:p5", conversation_id="pax-conv-1")
         store.dismiss_item(item.id)
         cap = plugin.get_capabilities()[0]
         self.assertEqual(asyncio.run(self._enqueued_by_next_request(cap, "sub-conv")), [])

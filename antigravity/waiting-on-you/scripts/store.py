@@ -63,7 +63,6 @@ class WaitingItem:
     pane_id: str | None = None
     conversation_id: str | None = None
     cwd: str | None = None
-    delivery: str | None = None
     watch: str | None = None
     dismiss_on: tuple[int, ...] | None = None
     watch_state: str | None = None
@@ -91,8 +90,6 @@ class WaitingItem:
             data["conversationId"] = self.conversation_id
         if self.cwd is not None:
             data["cwd"] = self.cwd
-        if self.delivery is not None:
-            data["delivery"] = self.delivery
         if self.watch is not None:
             data["watch"] = self.watch
         if self.dismiss_on is not None:
@@ -130,7 +127,6 @@ class WaitingItem:
             pane_id=clean_text(raw.get("paneId")),
             conversation_id=clean_text(raw.get("conversationId")),
             cwd=clean_text(raw.get("cwd")),
-            delivery=clean_text(raw.get("delivery")),
             watch=watch,
             dismiss_on=clean_exit_codes(raw.get("dismissOn")) if watch is not None else None,
             watch_state=clean_text(raw.get("watchState")) if watch is not None else None,
@@ -463,7 +459,6 @@ def add_item(
     pane_id: str | None = None,
     conversation_id: str | None = None,
     cwd: str | None = None,
-    delivery: str | None = None,
     watch: str | None = None,
     dismiss_on: tuple[int, ...] | None = None,
     watch_owner: str | None = None,
@@ -504,7 +499,6 @@ def add_item(
             pane_id=resolved_pane,
             conversation_id=resolved_conv,
             cwd=resolved_cwd,
-            delivery=clean_text(delivery),
             watch=cleaned_watch,
             dismiss_on=dismiss_on if cleaned_watch is not None else None,
             watch_state=WATCH_RUNNING if cleaned_watch is not None else None,
@@ -662,11 +656,6 @@ def _herdr_pane_agent(pane_id: str) -> dict[str, object] | None:
     return agent if isinstance(agent, dict) else None
 
 
-def _herdr_pane_status(pane_id: str) -> str | None:
-    agent = _herdr_pane_agent(pane_id)
-    return clean_text(agent.get("agent_status")) if agent is not None else None
-
-
 def live_pane_conversation(pane_id: str) -> str | None:
     agent = _herdr_pane_agent(pane_id)
     session = agent.get("agent_session") if agent is not None else None
@@ -679,23 +668,6 @@ def _herdr_pane_conversation_id(pane_id: str) -> str | None:
         return conv_id
     with _locked_state() as (_path, state):
         return clean_text(state.pane_sessions.get(pane_id, {}).get("conversationId"))
-
-
-def _send_herdr_prompt(pane_id: str, text: str) -> bool:
-    herdr = _herdr_bin()
-    if herdr is None:
-        return False
-    try:
-        proc = subprocess.run(
-            [herdr, "agent", "prompt", pane_id, text],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=False,
-        )
-        return proc.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
 
 
 RELAY_TIMEOUT_SECONDS = 60
@@ -778,8 +750,7 @@ def answer_item(
     delivered as usual with a line saying why it was not relayed.
 
     Returns (item, formatted_message, delivery_mode) where delivery_mode is
-    'prompt' (sent via herdr agent prompt), 'queued' (will be injected by hook or plugin watcher),
-    or 'relayed to <agent>'.
+    'queued' (delivered by a harness hook or plugin watcher) or 'relayed to <agent>'.
     """
     cleaned_id = clean_text(item_id)
     if cleaned_id is None:
@@ -849,27 +820,11 @@ def answer_item(
         if why is None:
             return target, message, f"relayed to {target.route.agent}"
         if interrupted is not None:
-            _deliver_if_idle(target, message)
             raise interrupted
     else:
         sync_herdr_pane(target.pane_id, open_count)
 
-    return target, message, "prompt" if _deliver_if_idle(target, message) else "queued"
-
-
-def _deliver_if_idle(target: WaitingItem, message: str) -> bool:
-    """Prompt the item's pane with its pending answer when the pane uses herdr prompt delivery and is idle or done."""
-    if target.delivery == "queue" or target.pane_id is None:
-        return False
-    status = _herdr_pane_status(target.pane_id)
-    if status not in ("idle", "done") or not _send_herdr_prompt(target.pane_id, message):
-        return False
-    with _locked_state() as (path, state):
-        state.pending_answers = [
-            ans for ans in state.pending_answers if not (ans.id == target.id and ans.text == message)
-        ]
-        _save_unlocked(path, state)
-    return True
+    return target, message, "queued"
 
 
 def drain_pending_answers(

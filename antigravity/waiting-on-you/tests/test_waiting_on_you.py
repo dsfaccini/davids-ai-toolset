@@ -278,7 +278,7 @@ class WaitingOnYouTest(unittest.TestCase):
         res_resp = json.loads(body.decode("utf-8"))
         self.assertEqual(res_resp["result"]["content"][0]["text"], f"Removed {added_id}.")
 
-    def test_herdr_sync_and_idle_prompt_delivery(self) -> None:
+    def test_herdr_sync_and_idle_reply_leaves_composer_alone(self) -> None:
         log_file = self.tmp / "herdr.log"
         fake_herdr = self.tmp / "herdr"
         fake_herdr.write_text(
@@ -296,14 +296,17 @@ class WaitingOnYouTest(unittest.TestCase):
         os.environ["HERDR_BIN_PATH"] = str(fake_herdr)
 
         item = store.add_item(title="Plug in key", conversation_id="conv-7")
-        _, _, mode = store.answer_item(item.id)
-        self.assertEqual(mode, "prompt")
-        self.assertEqual(store.drain_pending_answers(conversation_id="conv-7"), [])
+        _, message, mode = store.answer_item(item.id)
+        self.assertEqual(mode, "queued")
+        self.assertEqual(
+            hook.handle_hook({"hookEventName": "PreInvocation", "conversationId": "conv-7"}),
+            {"injectSteps": [{"userMessage": message}]},
+        )
 
         logged = log_file.read_text(encoding="utf-8").splitlines()
         self.assertIn("pane report-metadata w1:p1 --source waiting-on-you --token waiting_on_you=1", logged)
         self.assertIn("pane report-metadata w1:p1 --source waiting-on-you --clear-token waiting_on_you", logged)
-        self.assertTrue(any(line.startswith("agent prompt w1:p1 The user marked done") for line in logged))
+        self.assertFalse(any(line.startswith(("agent prompt ", "pane send-")) for line in logged))
 
     def _fake_relay(self, rc: int = 0, stderr: str = "") -> Path:
         """Puts a woy-relay on PATH that records its one argument and exits with rc."""
@@ -662,7 +665,7 @@ class WaitingOnYouTest(unittest.TestCase):
 
         img = self.tmp / "pax-shot.png"
         img.write_bytes(b"\x89PNG\r\n\x1a\n")
-        item = store.add_item(title="Check UI", conversation_id="conv-pax", delivery="queue")
+        item = store.add_item(title="Check UI", conversation_id="conv-pax")
         _, _, mode = store.answer_item(item.id, note="see attached", images=(str(img),))
         self.assertEqual(mode, "queued")
 
