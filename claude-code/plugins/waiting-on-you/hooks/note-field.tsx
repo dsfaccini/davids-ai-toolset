@@ -3,6 +3,18 @@ import type { ClientModule } from 'claude-code'
 // The keys that reach onKey as a word and type nothing.
 const NAMED = new Set(['up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown', 'delete', 'tab'])
 
+const deleteWord = (value: string): string => {
+  const chars = [...value]
+  while (chars.length > 0 && /\s/.test(chars[chars.length - 1] ?? '')) {
+    chars.pop()
+  }
+  while (chars.length > 0 && !/\s/.test(chars[chars.length - 1] ?? '')) {
+    chars.pop()
+  }
+
+  return chars.join('')
+}
+
 type Props = { text: string; placeholder: string; submitLabel: string }
 
 // An item's note field while a dialog holds the keyboard. An Input gets no keys
@@ -19,12 +31,16 @@ const NoteField: ClientModule<Props, { text: string; isActive: boolean }> = (pro
         surface.setState({ text, isActive: e.type === 'down' })
       }
     })
-    surface.onKey(({ key, ctrl, meta }) => {
+    surface.onKey(({ key, shift, ctrl, meta }) => {
       if (key === 'return') {
-        surface.post({ text, isSubmitted: true })
-        return
-      }
-      if (key === 'backspace') {
+        if (!shift) {
+          surface.post({ text, isSubmitted: true })
+          return
+        }
+        text += '\n'
+      } else if ((key === 'backspace' && (meta || ctrl)) || (ctrl && key === 'w')) {
+        text = deleteWord(text)
+      } else if (key === 'backspace') {
         text = [...text].slice(0, -1).join('')
       } else if (key === 'space') {
         text += ' '

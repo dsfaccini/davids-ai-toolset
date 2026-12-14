@@ -575,6 +575,28 @@ class WaitingOnYouTest(unittest.TestCase):
         win = self._run_fake_tui([27])
         self.assertEqual(win.getch_calls, 1)
 
+    def test_tui_ctrl_w_kitty_alt_backspace_and_shift_enter_in_note(self) -> None:
+        item = store.add_item(title="Explain", text_answer=True, conversation_id="conv-kitty")
+        self._run_fake_tui(
+            [ord("n")],
+            wch_events=[
+                *"one two",
+                "\x17",  # Ctrl+W deletes "two"
+                *"three",
+                "\x1b",
+                *"[127;3u",  # Kitty Alt+Backspace deletes "three"
+                *"four",
+                "\x1b",
+                *"[13;2u",  # Kitty Shift+Enter inserts newline without submitting
+                *"line2",
+                "\n",
+            ],
+        )
+        pending = store.drain_pending_answers(conversation_id="conv-kitty")
+        self.assertEqual(len(pending), 1)
+        self.assertIn(item.id, pending[0].text)
+        self.assertTrue(pending[0].text.endswith("one four\nline2"), pending[0].text)
+
     def test_tui_bracketed_paste_stays_text_in_the_note_and_is_ignored_in_the_list(self) -> None:
         item = store.add_item(title="Pick", options=("first", "second"), conversation_id="conv-paste")
         paste = ["\x1b", *"[200~", *"one.\r\r2 dy\nthree", *"\x1b[201~"]

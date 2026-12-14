@@ -217,10 +217,28 @@ test('under a dialog the note field takes the keys itself, a digit included', as
     await pane.key({ key, in: 'note-dlg001' })
   }
   await pane.key({ key: 'u', ctrl: true, in: 'note-dlg001' })
+  await pane.key({ key: 'space', in: 'note-dlg001' })
+  await pane.key({ key: 'typo', in: 'note-dlg001' })
+  await pane.key({ key: 'backspace', meta: true, in: 'note-dlg001' })
+  await pane.key({ key: 'extra', in: 'note-dlg001' })
+  await pane.key({ key: 'w', ctrl: true, in: 'note-dlg001' })
+  await pane.key({ key: 'return', shift: true, in: 'note-dlg001' })
+  await pane.key({ key: 'line2', in: 'note-dlg001' })
   expect(submitted).toEqual([])
   await pane.key({ key: 'return', in: 'note-dlg001' })
 
-  expect(submitted).toEqual(['The user replied on the "Waiting on you" pane: Merge the PR [dlg001]\n2 later'])
+  expect(submitted).toEqual(['The user replied on the "Waiting on you" pane: Merge the PR [dlg001]\n2 later \nline2'])
+  await pane.unmount()
+})
+
+test('the note Input sets rows > 1 so Shift+Enter inserts a newline instead of submitting', async ($, on) => {
+  engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_rows01', title: 'Multi-line note' })
+
+  const pane = await mountPane($)
+  const input = await pane.find({ type: 'Input', key: 'note-rows01' })
+  expect(Number(input?.props.rows ?? 0)).toBeGreaterThan(1)
   await pane.unmount()
 })
 

@@ -723,6 +723,7 @@ export const register: Register = on => {
               <Input
                 key={noteKey(item)}
                 value={drafts.get(item.id)}
+                rows={3}
                 {...noteLabels(item)}
                 onInput={value => {
                   drafts.set(item.id, value)

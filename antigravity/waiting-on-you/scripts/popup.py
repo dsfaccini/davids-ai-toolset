@@ -163,6 +163,10 @@ def _pasted_text(seq: str | int | None) -> str | None:
     return "".join(ch for ch in text if ch.isprintable())
 
 
+_KITTY_WORD_DELETE_RE = re.compile(r"^\[(?:(?:127|8);[35](?::1)?u|119;5(?::1)?u|27;[35];127~|27;5;119~)$")
+_KITTY_SHIFT_ENTER_RE = re.compile(r"^\[(?:13;2(?::1)?u|27;2;13~)$")
+
+
 def _delete_word(buf: list[str]) -> None:
     while buf and buf[-1].isspace():
         buf.pop()
@@ -191,7 +195,7 @@ def _prompt_line(
             note_tag = f" ({status_note})" if status_note else ""
             prefix = f"{prompt}{img_tag}{note_tag}: "
             avail = max(1, width - len(prefix) - 1)
-            shown = "".join(buf)[-avail:]
+            shown = "".join(buf).replace("\n", " ↵ ")[-avail:]
             stdscr.addnstr(height - 1, 0, prefix + shown, width - 1)
             stdscr.refresh()
             ch = stdscr.get_wch() if following is None else following
@@ -206,12 +210,19 @@ def _prompt_line(
                 if buf and buf[-1] != " ":
                     buf.append(" ")
                 continue
+            if ch == "\x17":
+                _delete_word(buf)
+                continue
             if ch == "\x1b":
                 seq = _escape_sequence(stdscr, -1)
                 if seq is None:
                     return None
-                if seq in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                if seq in ("\x7f", "\b", curses.KEY_BACKSPACE) or (
+                    isinstance(seq, str) and _KITTY_WORD_DELETE_RE.match(seq)
+                ):
                     _delete_word(buf)
+                elif isinstance(seq, str) and _KITTY_SHIFT_ENTER_RE.match(seq):
+                    buf.append("\n")
                 buf.extend(_pasted_text(seq) or "")
                 continue
             if ch == "\x16" and attached_images is not None:
