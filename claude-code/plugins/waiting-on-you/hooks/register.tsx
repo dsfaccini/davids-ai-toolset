@@ -349,37 +349,29 @@ const remember = async ($: EngineInterface, id: string) => {
 const hex = (value: string): string =>
   [...new TextEncoder().encode(value)].map(byte => byte.toString(16).padStart(2, '0')).join('')
 
-const lastLine = (value: string | undefined): string =>
-  (value ?? '').trim().split('\n').filter(line => line.trim() !== '').pop() ?? 'no output'
+const lastLine = (value: string): string =>
+  value.trim().split('\n').filter(line => line.trim() !== '').pop() ?? 'no output'
 
-const exitCode = (value: string | undefined): string | undefined => /Exit code (\d+)/.exec(value ?? '')?.[1]
+const RELAY_TIMEOUT_MS = 60_000
 
 // Sends a pressed option to the agent the route names, through a `woy-relay`
-// command on PATH that confirms delivery. The payload goes hex-encoded, so no
-// title or option reaches a shell. Undefined once woy-relay exited 0; otherwise
-// why the answer goes to this session as a prompt instead.
+// command on PATH that confirms delivery. It runs as a process, by argv with no
+// shell, and the payload goes hex-encoded. Undefined once woy-relay exited 0;
+// otherwise why the answer goes to this session as a prompt instead.
 const relay = async ($: EngineInterface, item: WaitingItem, route: Route, choice: string): Promise<string | undefined> => {
   const payload = { agent: route.agent, ref: route.ref, choice, title: item.title, followup: route.followups?.[choice] }
+  const startedAt = await $.clock.now()
   try {
-    const ran = await $.agent.call({
-      tool: 'Bash',
-      input: {
-        command: `woy-relay ${hex(JSON.stringify(payload))}`,
-        description: 'Relay a waiting-on-you answer',
-        timeout: 60_000,
-      },
-    })
-    // A command still running at its timeout, or when a message waits for the
-    // model, moves to the background and answers at once, before woy-relay exits.
-    return ran.deny !== undefined
-      ? `the woy-relay call was refused: ${ran.deny}`
-      : ran.isError === true
-        ? `${exitCode(ran.text) === undefined ? 'woy-relay did not finish' : `woy-relay exited ${exitCode(ran.text)}`}, delivery unconfirmed: ${lastLine(ran.text)}`
-        : isRecord(ran.result) && ran.result.backgroundTaskId !== undefined
-          ? `woy-relay moved to background task ${String(ran.result.backgroundTaskId)} before it finished, delivery unconfirmed`
-          : undefined
+    const ran = await $.process.run(['woy-relay', hex(JSON.stringify(payload))], { timeoutMs: RELAY_TIMEOUT_MS })
+    return ran.exitCode === 0
+      ? undefined
+      : `woy-relay exited ${ran.exitCode}, delivery unconfirmed: ${lastLine(ran.stderr)}`
   } catch (error) {
-    return `the woy-relay call was refused: ${error instanceof Error ? error.message : String(error)}`
+    // The run rejects when woy-relay cannot start, or when it is still running at the timeout.
+    const reason = error instanceof Error ? error.message : String(error)
+    return (await $.clock.now()) - startedAt >= RELAY_TIMEOUT_MS
+      ? `woy-relay timed out after ${RELAY_TIMEOUT_MS / 1000} s, delivery unconfirmed: ${reason}`
+      : `woy-relay did not start: ${reason}`
   }
 }
 

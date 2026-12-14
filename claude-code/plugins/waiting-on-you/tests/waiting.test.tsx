@@ -1,4 +1,4 @@
-import type { Origin, ToolCallResult } from 'claude-code'
+import type { Origin, ProcessRunResult } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
@@ -22,6 +22,13 @@ const mountPane = ($: TestEngine, isPromptCovered?: true) =>
     },
   })
 
+// What a stubbed `$.process.run` answers: the child's result, or a rejection.
+type RelayOutcome = { value: ProcessRunResult } | { deny: string }
+
+const exited = (exitCode: number, stderr = ''): RelayOutcome => ({
+  value: { exitCode, stdout: '', stderr, isStdoutTruncated: false, isStderrTruncated: false },
+})
+
 type TestMessage = {
   role: 'user' | 'assistant'
   text: string
@@ -42,17 +49,18 @@ const engine = (
     sessionId = 'session-1',
     messages = [],
     drops = () => false,
-    relays = (): ToolCallResult => ({ result: { stdout: 'gates-mgr status=working via=session-syncer:started', stderr: '' } }),
+    relays = () => exited(0),
   }: {
     stored?: Map<string, unknown>
     sessionId?: string
     messages?: TestMessage[]
     drops?: (text: string) => boolean
-    relays?: () => ToolCallResult
+    // `advance` moves the stubbed clock, as a run that waits out its timeout does.
+    relays?: (advance: (ms: number) => void) => RelayOutcome
   } = {},
 ) => {
   const submitted: string[] = []
-  const commands: string[] = []
+  const commands: (readonly string[])[] = []
   const contexts: (readonly string[])[] = []
   const opened: string[] = []
   const closed: string[] = []
@@ -91,19 +99,22 @@ const engine = (
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: sessionId }))
   on('session.messages', () => ({ value: messages }))
-  on('clock.now', () => ({ value: 10_000_000_000 }))
-  on('agent.call', (_, e) => {
-    commands.push(e.tool === 'Bash' && typeof e.input.command === 'string' ? e.input.command : `${e.tool}?`)
+  let now = 10_000_000_000
+  on('clock.now', () => ({ value: now }))
+  on('process.run', (_, e) => {
+    commands.push(e.argv)
 
-    return { value: relays() }
+    return relays(ms => {
+      now += ms
+    })
   })
 
   return { submitted, contexts, opened, closed, stored, commands }
 }
 
-// The JSON a `woy-relay <hex>` command carries.
-const relayed = (command: string | undefined) => {
-  const hex = /^woy-relay ([0-9a-f]+)$/.exec(command ?? '')?.[1] ?? ''
+// The JSON a `woy-relay <hex>` argv carries.
+const relayed = (argv: readonly string[] | undefined) => {
+  const hex = argv?.length === 2 && argv[0] === 'woy-relay' && /^[0-9a-f]+$/.test(argv[1] ?? '') ? (argv[1] ?? '') : ''
   return JSON.parse(new TextDecoder().decode(new Uint8Array((hex.match(/../g) ?? []).map(pair => parseInt(pair, 16)))))
 }
 
@@ -640,7 +651,6 @@ test('a routed option pressed with no note goes through woy-relay; the agent rea
   await pane.press({ key: 'route1-0' })
   expect(submitted).toEqual([])
   expect(commands.length).toBe(1)
-  expect(commands[0]).toMatch(/^woy-relay [0-9a-f]+$/)
   expect(relayed(commands[0])).toEqual({
     agent: 'gates-mgr',
     ref: 'enqueue #42 by an outside author?',
@@ -660,17 +670,22 @@ test('a routed option pressed with no note goes through woy-relay; the agent rea
   expect(stored.get('dismissed:session-1')).toEqual({ savedAt: 10_000_000_000, ids: ['route1'] })
 })
 
-test('a routed item answered with a note, a note alone, or a failed or refused relay comes as a prompt saying why', async ($, on) => {
-  const outcomes: ToolCallResult[] = [
-    { isError: true, result: 'Exit code 3', text: 'Exit code 3\nherdr-send: gates-mgr took the message but started no turn' },
-    { deny: 'auto mode blocked it' },
-    { result: { stdout: '', stderr: '', backgroundTaskId: 'b123', timedOutAfterMs: 60_000 } },
+test('a routed item answered with a note, a note alone, or a failed, timed-out or missing relay comes as a prompt saying why', async ($, on) => {
+  const outcomes: ((advance: (ms: number) => void) => RelayOutcome)[] = [
+    () => exited(3, 'herdr-send: gates-mgr took the message but started no turn\n'),
+    advance => {
+      advance(60_000)
+      return { deny: 'still running after 60000 ms' }
+    },
+    () => ({ deny: 'woy-relay: not found' }),
   ]
-  const { submitted, commands } = engine(on, { relays: () => outcomes.shift() ?? { deny: 'no outcome left' } })
+  const { submitted, commands } = engine(on, {
+    relays: advance => (outcomes.shift() ?? (() => ({ deny: 'no outcome left' })))(advance),
+  })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   const add = (id: string) =>
     $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: `toolu_${id}`, title: id, options: ['yes', 'no'], route: ROUTE })
-  for (const id of ['note01', 'alone1', 'fail01', 'deny01', 'bkgd01']) {
+  for (const id of ['note01', 'alone1', 'fail01', 'slow01', 'none01']) {
     await add(id)
   }
 
@@ -679,8 +694,8 @@ test('a routed item answered with a note, a note alone, or a failed or refused r
   await pane.press({ key: 'note01-0' })
   await pane.input({ key: 'note-alone1', text: 'ask me tomorrow' })
   await pane.press({ key: 'fail01-1' })
-  await pane.press({ key: 'deny01-0' })
-  await pane.press({ key: 'bkgd01-0' })
+  await pane.press({ key: 'slow01-0' })
+  await pane.press({ key: 'none01-0' })
   await pane.unmount()
 
   expect(commands.length).toBe(3)
@@ -689,8 +704,8 @@ test('a routed item answered with a note, a note alone, or a failed or refused r
     'The user picked "yes" on the "Waiting on you" pane: note01 [note01]\nNote: only after CI\nRouted to gates-mgr, not relayed: the user added a note.',
     'The user replied on the "Waiting on you" pane: alone1 [alone1]\nask me tomorrow\nRouted to gates-mgr, not relayed: the user answered without picking an option.',
     'The user picked "no" on the "Waiting on you" pane: fail01 [fail01]\nRouted to gates-mgr, not relayed: woy-relay exited 3, delivery unconfirmed: herdr-send: gates-mgr took the message but started no turn.',
-    'The user picked "yes" on the "Waiting on you" pane: deny01 [deny01]\nRouted to gates-mgr, not relayed: the woy-relay call was refused: auto mode blocked it.',
-    'The user picked "yes" on the "Waiting on you" pane: bkgd01 [bkgd01]\nRouted to gates-mgr, not relayed: woy-relay moved to background task b123 before it finished, delivery unconfirmed.',
+    'The user picked "yes" on the "Waiting on you" pane: slow01 [slow01]\nRouted to gates-mgr, not relayed: woy-relay timed out after 60 s, delivery unconfirmed: still running after 60000 ms.',
+    'The user picked "yes" on the "Waiting on you" pane: none01 [none01]\nRouted to gates-mgr, not relayed: woy-relay did not start: woy-relay: not found.',
   ])
 })
 
