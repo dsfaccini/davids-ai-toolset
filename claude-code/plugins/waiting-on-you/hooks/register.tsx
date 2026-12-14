@@ -367,8 +367,9 @@ const relay = async ($: EngineInterface, item: WaitingItem, route: Route, choice
       ? undefined
       : `woy-relay exited ${ran.exitCode}, delivery unconfirmed: ${lastLine(ran.stderr)}`
   } catch (error) {
-    // The run rejects when woy-relay cannot start, or when it is still running at the timeout.
-    const reason = error instanceof Error ? error.message : String(error)
+    // The run rejects when woy-relay cannot start, or when it is still running at the timeout,
+    // with a message the engine heads with "<plugin>: $.process.run: ".
+    const reason = (error instanceof Error ? error.message : String(error)).replace(/^.*?\$\.process\.run: /, '')
     return (await $.clock.now()) - startedAt >= RELAY_TIMEOUT_MS
       ? `woy-relay timed out after ${RELAY_TIMEOUT_MS / 1000} s, delivery unconfirmed: ${reason}`
       : `woy-relay did not start: ${reason}`
