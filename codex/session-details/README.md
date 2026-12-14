@@ -2,7 +2,7 @@
 
 Shows the functions of [agent-row-details](../../claude-code/plugins/agent-row-details) and [last-message-time](../../claude-code/plugins/last-message-time) in the Codex CLI footer.
 
-- See each subagent’s name, model, token count, and the first line of its task.
+- See recent subagents’ names, models, token counts, and the first line of each task.
 - See the local time and elapsed time once the last message is at least 15 minutes old. Sending a message resets that timer.
 
 ## Install

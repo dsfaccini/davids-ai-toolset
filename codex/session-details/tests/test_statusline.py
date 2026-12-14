@@ -22,12 +22,14 @@ class AppServerFixture:
             {"id": "child", "agentNickname": "Explorer", "model": "configured", "preview": "Read the files"},
             {"id": "older", "agentRole": "researcher", "model": "recorded"},
         ]}
-        self.history = {"root": [{"startedAt": 50, "completedAt": 100}]}
+        self.archived = {"root": [{"id": "closed", "agentNickname": "Closed worker"}]}
+        self.history = {"root": [{"startedAt": 50, "completedAt": 100, "status": "completed"}]}
 
     def request(self, method, params):
         self.calls.append((method, params))
         if method == "thread/list":
-            return {"data": self.children.get(params["parentThreadId"], [])}
+            children = self.archived if params.get("archived") else self.children
+            return {"data": children.get(params["ancestorThreadId"], []).copy()}
         if method == "thread/turns/list":
             return {"data": self.history.get(params["threadId"], [])}
         raise AssertionError(method)
@@ -72,6 +74,7 @@ class SessionDetailsTest(unittest.TestCase):
             }, 500)
         self.assertIn("Explorer · actual · 226 tokens · Read the files", self.render("root", 500))
         self.assertIn("researcher · recorded", self.render("root", 500))
+        self.assertIn("Closed worker", self.render("root", 500))
         self.assertEqual(self.render("elsewhere", 500), ["Codex"])
 
     def test_stdin_hook_and_mcp_resource(self):

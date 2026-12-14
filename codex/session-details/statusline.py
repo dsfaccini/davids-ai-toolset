@@ -15,6 +15,7 @@ from activity import codex_home, read_activity
 
 URI = "ui://session-details/footer"
 SNAPSHOT = "com.openai/codex-statusline-state"
+MAX_SUBAGENTS = 12
 TOOL = {
     "name": "statusline",
     "title": "Session details",
@@ -37,7 +38,7 @@ class AppServer:
         if self.socket is None:
             parent, child = socket.socketpair()
             self.socket = parent
-            parent.settimeout(1.5)
+            parent.settimeout(1)
             self.reader = parent.makefile("rb")
             with child:
                 self.process = subprocess.Popen(
@@ -129,10 +130,17 @@ class Statusline:
         if refresh:
             self.refresh_at = now + 5
             try:
-                listing = self.server.request("thread/list", {
-                    "parentThreadId": identifier, "useStateDbOnly": True, "limit": 12,
-                })
-                self.children = listing.get("data", [])
+                filters = {
+                    "ancestorThreadId": identifier, "sourceKinds": ["subAgentThreadSpawn"],
+                    "useStateDbOnly": True, "limit": MAX_SUBAGENTS,
+                }
+                self.children = self.server.request("thread/list", filters).get("data", [])
+                remaining = MAX_SUBAGENTS - len(self.children)
+                if remaining > 0:
+                    archived = self.server.request("thread/list", {
+                        **filters, "archived": True, "limit": remaining,
+                    })
+                    self.children.extend(archived.get("data", []))
             except (OSError, ValueError):
                 self.server.close()
         children = [(text(child.get("id")), child) for child in self.children]
@@ -146,7 +154,8 @@ class Statusline:
                 self.history_read = True
                 if history.get("data"):
                     latest = history["data"][0]
-                    self.historical_timestamp = latest.get("completedAt") or latest.get("startedAt")
+                    completed = latest.get("completedAt") if latest.get("status") == "completed" else None
+                    self.historical_timestamp = completed or latest.get("startedAt")
             except (OSError, ValueError):
                 self.server.close()
         timestamp = timestamp if timestamp is not None else self.historical_timestamp
