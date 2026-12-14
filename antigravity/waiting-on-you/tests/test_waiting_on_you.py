@@ -34,15 +34,16 @@ class _FakeWindow:
     def __init__(
         self,
         events: list[int | Callable[[], int]],
-        wch_events: list[str | int] | None = None,
+        wch_events: list[str | int | None] | None = None,
     ) -> None:
         self._events = list(events)
         self._wch_events = list(wch_events or [])
         self.getch_calls = 0
         self.texts: list[str] = []
+        self.delay = -1
 
-    def timeout(self, _delay: int) -> None:
-        pass
+    def timeout(self, delay: int) -> None:
+        self.delay = delay
 
     def erase(self) -> None:
         pass
@@ -76,9 +77,15 @@ class _FakeWindow:
         return event() if callable(event) else event
 
     def get_wch(self) -> str | int:
-        if not self._wch_events:
-            raise AssertionError("TUI prompt requested key after wch_events exhausted")
-        return self._wch_events.pop(0)
+        event = self._wch_events.pop(0) if self._wch_events else None
+        if event is not None:
+            return event
+        # A None event is a pause: a read with a timeout gets no key, a blocking read waits it out.
+        if self.delay >= 0:
+            raise curses.error("no input")
+        if self._wch_events:
+            return self.get_wch()
+        raise AssertionError("TUI prompt requested key after wch_events exhausted")
 
 
 class WaitingOnYouTest(unittest.TestCase):
@@ -486,7 +493,7 @@ class WaitingOnYouTest(unittest.TestCase):
         self,
         events: list[int | Callable[[], int]],
         *,
-        wch_events: list[str | int] | None = None,
+        wch_events: list[str | int | None] | None = None,
         initial_all: bool = False,
     ) -> _FakeWindow:
         win = _FakeWindow(events, wch_events=wch_events)
@@ -550,6 +557,44 @@ class WaitingOnYouTest(unittest.TestCase):
         win2 = self._run_fake_tui([ord("a"), ord("\n")])
         self.assertEqual(win2.getch_calls, 2)
         self.assertEqual(store.list_items(all_panes=True), [])
+
+    def test_tui_option_backspace_deletes_a_word_and_a_lone_esc_still_cancels_or_closes(self) -> None:
+        item = store.add_item(title="Pick", options=("first", "second"), conversation_id="conv-keys")
+        # Option+Backspace sends Esc then DEL: in the note it deletes "there", in the list it does nothing.
+        self._run_fake_tui(
+            [ord("n"), 27, ord("n"), ord("\n")],
+            wch_events=[*"hi there", "\x1b", "\x7f", "\n", None, "\x7f", *" lost", "\x1b"],
+        )
+        pending = store.drain_pending_answers(conversation_id="conv-keys")
+        self.assertEqual(len(pending), 1)
+        self.assertIn('picked "first"', pending[0].text)
+        self.assertIn(item.id, pending[0].text)
+        self.assertTrue(pending[0].text.endswith("Note: hi"), pending[0].text)
+
+        store.add_item(title="Stay", conversation_id="conv-keys")
+        win = self._run_fake_tui([27])
+        self.assertEqual(win.getch_calls, 1)
+
+    def test_tui_bracketed_paste_stays_text_in_the_note_and_is_ignored_in_the_list(self) -> None:
+        item = store.add_item(title="Pick", options=("first", "second"), conversation_id="conv-paste")
+        paste = ["\x1b", *"[200~", *"one.\r\r2 dy\nthree", *"\x1b[201~"]
+        self._run_fake_tui(
+            [27, ord("n"), ord("\n")],
+            wch_events=[*paste[1:], *paste, "\n"],
+        )
+        pending = store.drain_pending_answers(conversation_id="conv-paste")
+        self.assertEqual(len(pending), 1)
+        self.assertIn('picked "first"', pending[0].text)
+        self.assertIn(item.id, pending[0].text)
+        self.assertTrue(pending[0].text.endswith("Note: one. 2 dy three"), pending[0].text)
+
+    def test_tui_line_break_in_an_unframed_burst_is_a_space(self) -> None:
+        item = store.add_item(title="Pick", options=("first", "second"), conversation_id="conv-burst")
+        self._run_fake_tui([ord("n"), ord("\n")], wch_events=[*"one.", "\r", "\r", *"two", "\r"])
+        pending = store.drain_pending_answers(conversation_id="conv-burst")
+        self.assertEqual(len(pending), 1)
+        self.assertIn(item.id, pending[0].text)
+        self.assertTrue(pending[0].text.endswith("Note: one. two"), pending[0].text)
 
     def test_tui_ctrl_v_pastes_image_via_cc_clip_in_list_and_prompt(self) -> None:
         img1 = self.tmp / "shot1.png"

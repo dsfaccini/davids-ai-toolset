@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import curses
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -121,6 +122,54 @@ def _paste_clipboard_image(out_dir: Path | None = None) -> tuple[str | None, str
     return None, "Image paste unavailable."
 
 
+# The keys of one escape sequence, paste or dictation burst arrive within this window. A person's next keypress does not.
+_BURST_MS = 30
+_PASTE_START = "[200~"
+_PASTE_END = "\x1b[201~"
+
+
+def _key_within(stdscr: curses.window, wait_ms: int, resume_ms: int) -> str | int | None:
+    stdscr.timeout(wait_ms)
+    try:
+        return stdscr.get_wch()
+    except curses.error:
+        return None
+    finally:
+        stdscr.timeout(resume_ms)
+
+
+def _escape_sequence(stdscr: curses.window, resume_ms: int) -> str | int | None:
+    """What followed an Esc: None for an Esc press on its own, DEL or KEY_BACKSPACE for Option+Backspace, "[200~" and
+    the pasted text for a bracketed paste, or the rest of any other sequence."""
+    first = _key_within(stdscr, _BURST_MS, resume_ms)
+    if first != "[":
+        return first
+    seq = "["
+    while (key := _key_within(stdscr, _BURST_MS, resume_ms)) is not None:
+        seq += key if isinstance(key, str) else ""
+        if seq == _PASTE_START:
+            while not seq.endswith(_PASTE_END) and (key := _key_within(stdscr, -1, resume_ms)) is not None:
+                seq += key if isinstance(key, str) else ""
+            return seq.removesuffix(_PASTE_END)
+        if "@" <= seq[-1] <= "~":
+            return seq
+    return seq
+
+
+def _pasted_text(seq: str | int | None) -> str | None:
+    if not isinstance(seq, str) or not seq.startswith(_PASTE_START):
+        return None
+    text = re.sub(r"[\r\n]+", " ", seq.removeprefix(_PASTE_START))
+    return "".join(ch for ch in text if ch.isprintable())
+
+
+def _delete_word(buf: list[str]) -> None:
+    while buf and buf[-1].isspace():
+        buf.pop()
+    while buf and not buf[-1].isspace():
+        buf.pop()
+
+
 def _prompt_line(
     stdscr: curses.window,
     prompt: str,
@@ -130,6 +179,7 @@ def _prompt_line(
 ) -> str | None:
     buf = list(initial)
     status_note = ""
+    following: str | int | None = None
     curses.curs_set(1)
     stdscr.timeout(-1)
     try:
@@ -144,13 +194,26 @@ def _prompt_line(
             shown = "".join(buf)[-avail:]
             stdscr.addnstr(height - 1, 0, prefix + shown, width - 1)
             stdscr.refresh()
-            ch = stdscr.get_wch()
+            ch = stdscr.get_wch() if following is None else following
+            following = None
             if ch == curses.KEY_RESIZE:
                 continue
             if ch in ("\n", "\r", curses.KEY_ENTER):
-                return "".join(buf).strip()
+                following = _key_within(stdscr, _BURST_MS, -1)
+                if following is None:
+                    return "".join(buf).strip()
+                # A line break in a burst is pasted or dictated text the terminal sent unframed, not Enter.
+                if buf and buf[-1] != " ":
+                    buf.append(" ")
+                continue
             if ch == "\x1b":
-                return None
+                seq = _escape_sequence(stdscr, -1)
+                if seq is None:
+                    return None
+                if seq in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                    _delete_word(buf)
+                buf.extend(_pasted_text(seq) or "")
+                continue
             if ch == "\x16" and attached_images is not None:
                 pasted_path, msg = _paste_clipboard_image()
                 if pasted_path is not None:
@@ -393,7 +456,14 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             continue
         flash = ""
 
-        if key in (ord("q"), 27):
+        if key == 27:
+            seq = _escape_sequence(stdscr, 500)
+            if seq is None:
+                return
+            if _pasted_text(seq) is not None:
+                flash = "Paste ignored: press [n] first to paste into a note."
+            continue
+        if key == ord("q"):
             return
         if key == ord("a"):
             show_all = not show_all
@@ -620,7 +690,14 @@ def main(argv: list[str] | None = None) -> int:
 
     for signum in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(signum, _exit_on_signal)
-    curses.wrapper(lambda stdscr: _run_tui(stdscr, initial_all=bool(args.all)))
+    # Bracketed paste mode makes the terminal frame a paste, so a line break in it never reads as Enter.
+    sys.stdout.write("\x1b[?2004h")
+    sys.stdout.flush()
+    try:
+        curses.wrapper(lambda stdscr: _run_tui(stdscr, initial_all=bool(args.all)))
+    finally:
+        sys.stdout.write("\x1b[?2004l")
+        sys.stdout.flush()
     return 0
 
 

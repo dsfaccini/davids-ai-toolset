@@ -69,13 +69,13 @@ An answer can go straight to another agent. `add` takes `route` on an item with 
 - `↑`/`↓` or `j`/`k`: select item
 - `Enter`: mark done (or pick first option / prompt for text answer)
 - `1`-`9`: pick numbered option
-- `n`: add/edit optional note (or submit text answer); press `Ctrl+V` while typing to attach a clipboard image
+- `n`: add/edit optional note (or submit text answer); while typing, `Ctrl+V` attaches a clipboard image and `Option+Backspace` (Esc then DEL) deletes a word. Pasted or dictated text stays in the note with its line breaks as spaces: the TUI turns on bracketed paste, and reads a line break followed at once by more input as text, not Enter. A paste in the item list is ignored.
 - `Ctrl+V`: attach a clipboard image to the selected item (via `cc-clip paste`, `pngpaste`, `wl-paste`, or `xclip`)
 - `r`: reply with note/image alone
 - `d`: dismiss without answering, after a `y`/`n` confirmation; the agent learns of it from a system message on its next turn
 - `c`: copy detail to clipboard
 - `a`: toggle focused pane vs all panes
-- `q` / `Esc`: close popup (also closes itself once no items remain in the current view)
+- `q` / `Esc`: close popup (also closes itself once no items remain in the current view). Only an Esc pressed on its own closes the popup or cancels the note being typed; an escape sequence such as `Option+Backspace` does neither.
 
 ## CLI fallback
 
