@@ -47,5 +47,6 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 
 - [duplicate-thread-guard](codex/duplicate-thread-guard): stops an agent from creating the same Codex app task twice.
 - [sfw-package-manager-guard](codex/sfw-package-manager-guard): Codex `PreToolUse` hook config blocking unshimmed package installs.
+- [session-details](codex/session-details): shows subagent models, token counts, and the last message time in the Codex CLI footer.
 - [shell-guards](codex/shell-guards): Codex `PreToolUse` hook config running `shell-guards`.
 - [waiting-on-you](codex/waiting-on-you): non-blocking actions and questions for Codex with the shared herdr pane.

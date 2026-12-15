@@ -10,7 +10,9 @@ Because `agy` CLI has no native TUI side-pane mod API, this plugin combines:
 - **Watched tasks**: `add` takes the id of a background `run_command` task as `watch`, and the item clears itself when that task ends (see [Watches](#watches)).
 - **Routed items**: `add` takes `route`, and a pressed option with no note goes to another agent through `woy-relay` (see [Routes](#routes)).
 - **`/statusline` script** (`scripts/statusline.py`) showing `<N> waiting on you · <title> · prefix+y` beneath the built-in status bar.
-- **Herdr pane TUI & CLI** (`scripts/popup.py`) to inspect and answer open items across the originating pane or all panes, delivering immediately via `herdr agent prompt` when idle or queuing for the `Stop` hook while working, and syncing the `waiting_on_you` pane token to herdr so panes/tabs/workspaces show the peach indicator dot.
+- **Herdr pane TUI & CLI** (`scripts/popup.py`) to inspect and answer open items across the originating pane or all panes, syncing the `waiting_on_you` pane token to herdr so panes/tabs/workspaces show the peach indicator dot.
+
+An answer arrives at the agent’s next `PreInvocation` or `Stop` hook. An idle agent reads it when its next turn starts. Your draft stays in the composer until you submit it.
 
 ## Install
 

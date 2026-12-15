@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "session_details": {
+      "command": "python3",
+      "cwd": ".",
+      "args": [
+        "statusline.py"
+      ],
+      "env_vars": [
+        "CODEX_HOME"
+      ]
+    }
+  }
+}

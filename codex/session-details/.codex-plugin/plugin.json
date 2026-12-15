@@ -1,0 +1,10 @@
+{
+  "name": "session-details",
+  "version": "0.1.0",
+  "description": "Show subagent models, token counts, and the last message time in the Codex terminal footer.",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Session details",
+    "shortDescription": "Subagent details and last message time"
+  }
+}

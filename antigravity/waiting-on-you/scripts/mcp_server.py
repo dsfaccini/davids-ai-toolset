@@ -190,7 +190,6 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
             conversation_id=thread,
             pane_id=store.clean_text(arguments.get("_woy_pane")) if codex else None,
             cwd=store.clean_text(arguments.get("_woy_cwd")) if codex else None,
-            delivery="queue" if codex else None,
             use_environment=not codex,
             watch=watch,
             dismiss_on=dismiss_on,
