@@ -21,6 +21,7 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 
 - [agent-row-details](claude-code/plugins/agent-row-details): adds each subagent's model and token count to its row in the agent list.
 - [last-message-time](claude-code/plugins/last-message-time): shows when the last message was sent, after a resume or a long idle.
+- [last-message-time](muse/last-message-time): on session start, reports when the last message was sent, after a resume or a long idle.
 - [sfw-package-manager-guard](claude-code/plugins/sfw-package-manager-guard): blocks package installs bypassing Socket Firewall (`sfw`) shims, including path-invoked package managers, `PATH=` overrides, and `python`/`python3 -m pip install|download|wheel`. Also installs into Grok Build, Codex, Antigravity and mastracode.
 - [shell-guards](claude-code/plugins/shell-guards): compiled PreToolUse guards blocking force pushes, busy-wait loops, broad process kills, unapproved recursive deletes, secret reads, `git --no-verify`, headless `claude -p`, manual `uv.lock`/drizzle meta edits, whole-suite test/typecheck runs in `pydantic-ai`, and (opt-in) unshimmed package installs. Also installs into Grok Build, Codex, Antigravity, pi, opencode2 and mastracode.
 - [waiting-on-you](claude-code/plugins/waiting-on-you): a pane of actions and questions the agent is waiting on you for; it keeps working, and hears your answer when you give it.
@@ -50,3 +51,4 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 - [session-details](codex/session-details): shows subagent models, token counts, and the last message time in the Codex CLI footer.
 - [shell-guards](codex/shell-guards): Codex `PreToolUse` hook config running `shell-guards`.
 - [waiting-on-you](codex/waiting-on-you): non-blocking actions and questions for Codex with the shared herdr pane.
+- [waiting-on-you](muse/waiting-on-you): native Muse plugin for non-blocking user asks with woy MCP tools, pickup hooks, and the shared herdr pane.

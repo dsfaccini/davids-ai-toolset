@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "name": "waiting-on-you",
+  "displayName": "Waiting on You",
+  "version": "0.1.0",
+  "description": "Non-blocking actions and questions for the user in Muse: woy MCP tools and pickup hooks over the shared waiting-on-you store.",
+  "compat": {
+    "source": "native",
+    "manifestDir": ".muse-plugin"
+  },
+  "capabilities": {
+    "skills": [],
+    "commands": [],
+    "hooks": [
+      {
+        "id": "session-start",
+        "event": "SessionStart",
+        "command": [
+          "sh",
+          "hooks/session-start.sh"
+        ],
+        "timeoutMs": 10000
+      },
+      {
+        "id": "user-prompt-submit",
+        "event": "UserPromptSubmit",
+        "command": [
+          "sh",
+          "hooks/user-prompt-submit.sh"
+        ],
+        "timeoutMs": 10000
+      },
+      {
+        "id": "stop",
+        "event": "Stop",
+        "command": [
+          "sh",
+          "hooks/stop.sh"
+        ],
+        "timeoutMs": 10000
+      }
+    ],
+    "mcpServers": [
+      {
+        "id": "woy",
+        "transport": "stdio",
+        "command": [
+          "python3",
+          "scripts/mcp_woy.py"
+        ]
+      }
+    ],
+    "reminders": []
+  }
+}

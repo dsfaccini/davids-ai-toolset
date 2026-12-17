@@ -1,0 +1,1195 @@
+#!/usr/bin/env python3
+"""Persistent state store, herdr metadata sync, answer delivery, and watched background tasks for waiting-on-you."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import logging
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+SAVED_FOR_SECONDS = 30 * 24 * 60 * 60
+TITLE = "Waiting on you"
+HERDR_SOURCE = "waiting-on-you"
+HERDR_TOKEN = "waiting_on_you"
+
+WATCH_RUNNING = "running"
+WATCH_EXITED = "exited"
+WATCH_STOPPED = "stopped"
+WATCH_POLL_SECONDS = 1.0
+_LOGGER = logging.getLogger("waiting-on-you")
+# A shell reports a job killed by one of these signals as exit code 128 + the signal number.
+_KILLED_EXIT_CODES = frozenset(128 + sig for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGKILL, signal.SIGTERM))
+
+
+ROUTE_ERROR = "route needs options, and an agent and a ref that are not empty"
+
+
+@dataclass(frozen=True)
+class Route:
+    """Where a pressed option goes without the agent: the herdr agent that asked, its own text for the ask, and the
+    instruction sent with each option's answer."""
+
+    agent: str
+    ref: str
+    followups: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {"agent": self.agent, "ref": self.ref}
+        if self.followups:
+            data["followups"] = dict(self.followups)
+        return data
+
+
+@dataclass(frozen=True)
+class WaitingItem:
+    id: str
+    title: str
+    detail: str | None = None
+    unblocks: str | None = None
+    options: tuple[str, ...] | None = None
+    text_answer: bool = False
+    created_at: float = 0.0
+    pane_id: str | None = None
+    conversation_id: str | None = None
+    cwd: str | None = None
+    watch: str | None = None
+    dismiss_on: tuple[int, ...] | None = None
+    watch_state: str | None = None
+    watch_exit_code: int | None = None
+    watch_owner: str | None = None
+    route: Route | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {
+            "id": self.id,
+            "title": self.title,
+            "createdAt": self.created_at,
+        }
+        if self.detail is not None:
+            data["detail"] = self.detail
+        if self.unblocks is not None:
+            data["unblocks"] = self.unblocks
+        if self.options is not None:
+            data["options"] = list(self.options)
+        if self.text_answer:
+            data["textAnswer"] = True
+        if self.pane_id is not None:
+            data["paneId"] = self.pane_id
+        if self.conversation_id is not None:
+            data["conversationId"] = self.conversation_id
+        if self.cwd is not None:
+            data["cwd"] = self.cwd
+        if self.watch is not None:
+            data["watch"] = self.watch
+        if self.dismiss_on is not None:
+            data["dismissOn"] = list(self.dismiss_on)
+        if self.watch_state is not None:
+            data["watchState"] = self.watch_state
+        if self.watch_exit_code is not None:
+            data["watchExitCode"] = self.watch_exit_code
+        if self.watch_owner is not None:
+            data["watchOwner"] = self.watch_owner
+        if self.route is not None:
+            data["route"] = self.route.to_dict()
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: object) -> WaitingItem | None:
+        if not isinstance(raw, dict):
+            return None
+        item_id = clean_text(raw.get("id"))
+        title = clean_text(raw.get("title"))
+        if item_id is None or title is None:
+            return None
+        options = clean_texts(raw.get("options"))
+        created_raw = raw.get("createdAt")
+        created_at = float(created_raw) if isinstance(created_raw, (int, float)) else 0.0
+        watch = clean_text(raw.get("watch"))
+        return cls(
+            id=item_id,
+            title=title,
+            detail=clean_text(raw.get("detail")),
+            unblocks=clean_text(raw.get("unblocks")),
+            options=options,
+            text_answer=(options is None and raw.get("textAnswer") is True),
+            created_at=created_at,
+            pane_id=clean_text(raw.get("paneId")),
+            conversation_id=clean_text(raw.get("conversationId")),
+            cwd=clean_text(raw.get("cwd")),
+            watch=watch,
+            dismiss_on=clean_exit_codes(raw.get("dismissOn")) if watch is not None else None,
+            watch_state=clean_text(raw.get("watchState")) if watch is not None else None,
+            watch_exit_code=clean_exit_code(raw.get("watchExitCode")),
+            watch_owner=clean_text(raw.get("watchOwner")),
+            route=clean_route(raw.get("route"), options),
+        )
+
+
+@dataclass(frozen=True)
+class PendingAnswer:
+    id: str
+    text: str
+    created_at: float
+    pane_id: str | None = None
+    conversation_id: str | None = None
+    cwd: str | None = None
+    images: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {
+            "id": self.id,
+            "text": self.text,
+            "createdAt": self.created_at,
+        }
+        if self.pane_id is not None:
+            data["paneId"] = self.pane_id
+        if self.conversation_id is not None:
+            data["conversationId"] = self.conversation_id
+        if self.cwd is not None:
+            data["cwd"] = self.cwd
+        if self.images:
+            data["images"] = list(self.images)
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: object) -> PendingAnswer | None:
+        if not isinstance(raw, dict):
+            return None
+        item_id = clean_text(raw.get("id"))
+        text = clean_text(raw.get("text"))
+        if item_id is None or text is None:
+            return None
+        created_raw = raw.get("createdAt")
+        created_at = float(created_raw) if isinstance(created_raw, (int, float)) else 0.0
+        return cls(
+            id=item_id,
+            text=text,
+            created_at=created_at,
+            pane_id=clean_text(raw.get("paneId")),
+            conversation_id=clean_text(raw.get("conversationId")),
+            cwd=clean_text(raw.get("cwd")),
+            images=clean_texts(raw.get("images")) or (),
+        )
+
+
+@dataclass(frozen=True)
+class PendingNotice:
+    """Something the agent learns on its next turn, such as how a watch ended; delivering it never starts a turn."""
+
+    id: str
+    text: str
+    created_at: float
+    pane_id: str | None = None
+    conversation_id: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {
+            "id": self.id,
+            "text": self.text,
+            "createdAt": self.created_at,
+        }
+        if self.pane_id is not None:
+            data["paneId"] = self.pane_id
+        if self.conversation_id is not None:
+            data["conversationId"] = self.conversation_id
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: object) -> PendingNotice | None:
+        if not isinstance(raw, dict):
+            return None
+        item_id = clean_text(raw.get("id"))
+        text = clean_text(raw.get("text"))
+        if item_id is None or text is None:
+            return None
+        created_raw = raw.get("createdAt")
+        created_at = float(created_raw) if isinstance(created_raw, (int, float)) else 0.0
+        return cls(
+            id=item_id,
+            text=text,
+            created_at=created_at,
+            pane_id=clean_text(raw.get("paneId")),
+            conversation_id=clean_text(raw.get("conversationId")),
+        )
+
+
+@dataclass
+class StoreState:
+    items: list[WaitingItem]
+    pending_answers: list[PendingAnswer]
+    pane_sessions: dict[str, dict[str, str]]
+    pending_notices: list[PendingNotice]
+
+
+def clean_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped if stripped else None
+
+
+def clean_texts(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, list):
+        return None
+    out: list[str] = []
+    for entry in value:
+        cleaned = clean_text(entry)
+        if cleaned is not None:
+            out.append(cleaned)
+    return tuple(out) if out else None
+
+
+def clean_route(value: object, options: tuple[str, ...] | None) -> Route | None:
+    """A route with an agent and a ref, on an item with options, keeping the followups of those options only."""
+    if not isinstance(value, dict) or options is None:
+        return None
+    agent = clean_text(value.get("agent"))
+    ref = clean_text(value.get("ref"))
+    if agent is None or ref is None:
+        return None
+    raw = value.get("followups")
+    followups = tuple(
+        (option, followup)
+        for option in options
+        if isinstance(raw, dict) and (followup := clean_text(raw.get(option))) is not None
+    )
+    return Route(agent=agent, ref=ref, followups=followups)
+
+
+def clean_exit_code(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 255:
+        return None
+    return value
+
+
+def clean_exit_codes(value: object) -> tuple[int, ...] | None:
+    """A non-empty list of exit codes 0-255 as a tuple, else None."""
+    if not isinstance(value, list) or not value:
+        return None
+    codes: list[int] = []
+    for entry in value:
+        code = clean_exit_code(entry)
+        if code is None:
+            return None
+        if code not in codes:
+            codes.append(code)
+    return tuple(codes)
+
+
+def state_file_path() -> Path:
+    override = clean_text(os.environ.get("WAITING_ON_YOU_STATE_FILE"))
+    if override is not None:
+        return Path(override).expanduser()
+    xdg_state = clean_text(os.environ.get("XDG_STATE_HOME"))
+    base = Path(xdg_state).expanduser() if xdg_state is not None else Path.home() / ".local" / "state"
+    return base / "waiting-on-you" / "antigravity.json"
+
+
+def images_dir() -> Path:
+    return state_file_path().parent / "images"
+
+
+def _empty_state() -> StoreState:
+    return StoreState(items=[], pending_answers=[], pane_sessions={}, pending_notices=[])
+
+
+def _load_unlocked(path: Path, now: float) -> StoreState:
+    if not path.exists():
+        return _empty_state()
+    try:
+        raw: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return _empty_state()
+    if not isinstance(raw, dict):
+        return _empty_state()
+
+    cutoff = now - SAVED_FOR_SECONDS
+    items: list[WaitingItem] = []
+    raw_items = raw.get("items")
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            parsed = WaitingItem.from_dict(entry)
+            if parsed is not None and (parsed.created_at == 0.0 or parsed.created_at >= cutoff):
+                items.append(parsed)
+
+    pending: list[PendingAnswer] = []
+    raw_pending = raw.get("pendingAnswers")
+    if isinstance(raw_pending, list):
+        for entry in raw_pending:
+            parsed_ans = PendingAnswer.from_dict(entry)
+            if parsed_ans is not None and (parsed_ans.created_at == 0.0 or parsed_ans.created_at >= cutoff):
+                pending.append(parsed_ans)
+
+    notices: list[PendingNotice] = []
+    raw_notices = raw.get("pendingNotices")
+    if isinstance(raw_notices, list):
+        for entry in raw_notices:
+            parsed_notice = PendingNotice.from_dict(entry)
+            if parsed_notice is not None and (parsed_notice.created_at == 0.0 or parsed_notice.created_at >= cutoff):
+                notices.append(parsed_notice)
+
+    pane_sessions: dict[str, dict[str, str]] = {}
+    raw_sessions = raw.get("paneSessions")
+    if isinstance(raw_sessions, dict):
+        for pane_key, session_val in raw_sessions.items():
+            if not isinstance(pane_key, str) or not isinstance(session_val, dict):
+                continue
+            entry_map: dict[str, str] = {}
+            for k in ("conversationId", "cwd"):
+                v = clean_text(session_val.get(k))
+                if v is not None:
+                    entry_map[k] = v
+            if entry_map:
+                pane_sessions[pane_key] = entry_map
+
+    return StoreState(items=items, pending_answers=pending, pane_sessions=pane_sessions, pending_notices=notices)
+
+
+def _save_unlocked(path: Path, state: StoreState) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {
+        "version": 1,
+        "items": [item.to_dict() for item in state.items],
+        "pendingAnswers": [ans.to_dict() for ans in state.pending_answers],
+        "pendingNotices": [notice.to_dict() for notice in state.pending_notices],
+        "paneSessions": state.pane_sessions,
+    }
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def _locked_state(now: float | None = None) -> Iterator[tuple[Path, StoreState]]:
+    path = state_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            current_time = time.time() if now is None else now
+            state = _load_unlocked(path, current_time)
+            yield path, state
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _herdr_bin() -> str | None:
+    if os.environ.get("WAITING_ON_YOU_SKIP_HERDR") == "1":
+        return None
+    env_bin = clean_text(os.environ.get("HERDR_BIN_PATH"))
+    if env_bin is not None and Path(env_bin).is_file():
+        return env_bin
+    return shutil.which("herdr")
+
+
+def sync_herdr_pane(pane_id: str | None, open_count: int) -> None:
+    if pane_id is None:
+        return
+    herdr = _herdr_bin()
+    if herdr is None:
+        return
+    cmd = [herdr, "pane", "report-metadata", pane_id, "--source", HERDR_SOURCE]
+    if open_count > 0:
+        cmd.extend(["--token", f"{HERDR_TOKEN}={open_count}"])
+    else:
+        cmd.extend(["--clear-token", HERDR_TOKEN])
+    try:
+        subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def count_for_pane(items: list[WaitingItem], pane_id: str) -> int:
+    return sum(1 for item in items if item.pane_id == pane_id)
+
+
+def record_pane_session(
+    pane_id: str | None,
+    conversation_id: str | None,
+    cwd: str | None,
+) -> int:
+    """Record active session for pane_id and return current open count for this session/pane."""
+    with _locked_state() as (path, state):
+        if pane_id is not None:
+            entry = dict(state.pane_sessions.get(pane_id, {}))
+            if conversation_id is not None:
+                entry["conversationId"] = conversation_id
+            if cwd is not None:
+                entry["cwd"] = cwd
+            if entry:
+                state.pane_sessions[pane_id] = entry
+        if pane_id is not None and conversation_id is not None:
+            state.items = [
+                replace(item, pane_id=pane_id)
+                if item.conversation_id == conversation_id and item.pane_id != pane_id
+                else item
+                for item in state.items
+            ]
+        _stop_orphaned_watches(state, time.time())
+        _save_unlocked(path, state)
+        open_count = count_for_pane(state.items, pane_id) if pane_id is not None else 0
+    sync_herdr_pane(pane_id, open_count)
+    return open_count
+
+
+def add_item(
+    title: str,
+    detail: str | None = None,
+    unblocks: str | None = None,
+    options: tuple[str, ...] | None = None,
+    text_answer: bool = False,
+    pane_id: str | None = None,
+    conversation_id: str | None = None,
+    cwd: str | None = None,
+    watch: str | None = None,
+    dismiss_on: tuple[int, ...] | None = None,
+    watch_owner: str | None = None,
+    route: Route | None = None,
+    *,
+    use_environment: bool = True,
+) -> WaitingItem:
+    """Add an item. With `watch`, the `WatchPoller` named by `watch_owner` polls that background task. With
+    `route`, `answer_item` sends a pressed option with no note through woy-relay."""
+    cleaned_title = clean_text(title)
+    if cleaned_title is None:
+        raise ValueError("title is required")
+
+    resolved_pane = clean_text(pane_id)
+    resolved_conv = clean_text(conversation_id)
+    if use_environment:
+        resolved_pane = resolved_pane or clean_text(os.environ.get("HERDR_PANE_ID"))
+        resolved_conv = resolved_conv or clean_text(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+    resolved_cwd = clean_text(cwd) or os.getcwd()
+    cleaned_watch = clean_text(watch)
+
+    now = time.time()
+    with _locked_state(now) as (path, state):
+        if resolved_conv is None and resolved_pane is not None:
+            resolved_conv = state.pane_sessions.get(resolved_pane, {}).get("conversationId")
+        existing_ids = {item.id for item in state.items}
+        item_id = secrets.token_hex(3)
+        while item_id in existing_ids:
+            item_id = secrets.token_hex(3)
+        item = WaitingItem(
+            id=item_id,
+            title=cleaned_title,
+            detail=clean_text(detail),
+            unblocks=clean_text(unblocks),
+            options=options,
+            text_answer=(options is None and text_answer),
+            created_at=now,
+            pane_id=resolved_pane,
+            conversation_id=resolved_conv,
+            cwd=resolved_cwd,
+            watch=cleaned_watch,
+            dismiss_on=dismiss_on if cleaned_watch is not None else None,
+            watch_state=WATCH_RUNNING if cleaned_watch is not None else None,
+            watch_owner=clean_text(watch_owner) if cleaned_watch is not None else None,
+            route=route if options is not None else None,
+        )
+        state.items.append(item)
+        _save_unlocked(path, state)
+        open_count = count_for_pane(state.items, resolved_pane) if resolved_pane is not None else 0
+    sync_herdr_pane(resolved_pane, open_count)
+    return item
+
+
+def resolve_item(item_id: str, *, conversation_id: str | None = None) -> WaitingItem | None:
+    cleaned_id = clean_text(item_id)
+    if cleaned_id is None:
+        return None
+    removed: WaitingItem | None = None
+    open_count = 0
+    with _locked_state() as (path, state):
+        remaining: list[WaitingItem] = []
+        for item in state.items:
+            if (
+                item.id == cleaned_id
+                and removed is None
+                and (conversation_id is None or item.conversation_id == conversation_id)
+            ):
+                removed = item
+            else:
+                remaining.append(item)
+        if removed is not None:
+            state.items = remaining
+            _save_unlocked(path, state)
+            if removed.pane_id is not None:
+                open_count = count_for_pane(state.items, removed.pane_id)
+    if removed is not None:
+        sync_herdr_pane(removed.pane_id, open_count)
+    return removed
+
+
+def resolve_conversation_items(conversation_id: str) -> int:
+    """Remove all open items and pending answers for a deleted conversation."""
+    cleaned_conv = clean_text(conversation_id)
+    if cleaned_conv is None:
+        return 0
+    affected_panes: dict[str, int] = {}
+    removed_count = 0
+    with _locked_state() as (path, state):
+        kept_items: list[WaitingItem] = []
+        removed_panes: set[str] = set()
+        for item in state.items:
+            if item.conversation_id == cleaned_conv:
+                removed_count += 1
+                if item.pane_id is not None:
+                    removed_panes.add(item.pane_id)
+            else:
+                kept_items.append(item)
+        kept_answers = [ans for ans in state.pending_answers if ans.conversation_id != cleaned_conv]
+        kept_notices = [notice for notice in state.pending_notices if notice.conversation_id != cleaned_conv]
+        changed = (
+            removed_count > 0
+            or len(kept_answers) != len(state.pending_answers)
+            or len(kept_notices) != len(state.pending_notices)
+        )
+        if changed:
+            state.items = kept_items
+            state.pending_answers = kept_answers
+            state.pending_notices = kept_notices
+            _save_unlocked(path, state)
+            for pane in removed_panes:
+                affected_panes[pane] = count_for_pane(state.items, pane)
+    for pane, open_count in affected_panes.items():
+        sync_herdr_pane(pane, open_count)
+    return removed_count
+
+
+def list_items(
+    *,
+    pane_id: str | None = None,
+    conversation_id: str | None = None,
+    all_panes: bool = False,
+) -> list[WaitingItem]:
+    with _locked_state() as (path, state):
+        if _stop_orphaned_watches(state, time.time()):
+            _save_unlocked(path, state)
+        if all_panes:
+            return list(state.items)
+        matched: list[WaitingItem] = []
+        for item in state.items:
+            if conversation_id is not None and item.conversation_id == conversation_id:
+                matched.append(item)
+            elif pane_id is not None and item.pane_id == pane_id:
+                matched.append(item)
+        return matched
+
+
+def format_answer_message(
+    item: WaitingItem,
+    *,
+    choice: str | None = None,
+    note: str | None = None,
+    note_alone: bool = False,
+    images: tuple[str, ...] = (),
+) -> str:
+    cleaned_choice = clean_text(choice)
+    cleaned_note = clean_text(note)
+    cleaned_images = tuple(p for p in (clean_text(i) for i in images) if p is not None)
+    head = f'on the "{TITLE}" pane: {item.title} [{item.id}]'
+    lines: list[str] = []
+    if cleaned_choice is not None:
+        lines.append(f'The user picked "{cleaned_choice}" {head}')
+        if cleaned_note is not None:
+            lines.append(f"Note: {cleaned_note}")
+    elif note_alone or item.text_answer:
+        if cleaned_note is None and not cleaned_images:
+            raise ValueError("a non-empty reply is required")
+        lines.append(f"The user replied {head}")
+        if cleaned_note is not None:
+            lines.append(cleaned_note)
+    else:
+        lines.append(f"The user marked done {head}")
+        if cleaned_note is not None:
+            lines.append(f"Note: {cleaned_note}")
+    for image_path in cleaned_images:
+        lines.append(f"Image: {image_path}")
+    return "\n".join(lines)
+
+
+def _herdr_pane_agent(pane_id: str) -> dict[str, object] | None:
+    herdr = _herdr_bin()
+    if herdr is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [herdr, "agent", "get", pane_id],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        parsed: object = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    result = parsed.get("result")
+    if not isinstance(result, dict):
+        return None
+    agent = result.get("agent")
+    return agent if isinstance(agent, dict) else None
+
+
+def live_pane_conversation(pane_id: str) -> str | None:
+    agent = _herdr_pane_agent(pane_id)
+    session = agent.get("agent_session") if agent is not None else None
+    return clean_text(session.get("value")) if isinstance(session, dict) else None
+
+
+def _herdr_pane_conversation_id(pane_id: str) -> str | None:
+    conv_id = live_pane_conversation(pane_id)
+    if conv_id is not None:
+        return conv_id
+    with _locked_state() as (_path, state):
+        return clean_text(state.pane_sessions.get(pane_id, {}).get("conversationId"))
+
+
+RELAY_TIMEOUT_SECONDS = 60
+
+
+def _relay(item: WaitingItem, route: Route, choice: str) -> str | None:
+    """Send a pressed option to the agent the route names, through a `woy-relay` command on PATH that confirms
+    delivery. The payload goes hex-encoded as one argument, with no shell. None once woy-relay exited 0; otherwise
+    why the answer goes to the item's own agent instead.
+
+    woy-relay runs in its own process group, so a timeout or an interruption stops the herdr-send under it too.
+    """
+    relay = shutil.which("woy-relay")
+    if relay is None:
+        return "woy-relay is not on PATH"
+    payload = {
+        "agent": route.agent,
+        "ref": route.ref,
+        "choice": choice,
+        "title": item.title,
+        "followup": dict(route.followups).get(choice),
+        "pane": item.pane_id,
+    }
+    try:
+        proc = subprocess.Popen(
+            [relay, json.dumps(payload).encode().hex()],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return f"woy-relay did not start: {exc}"
+    try:
+        _, err = proc.communicate(timeout=RELAY_TIMEOUT_SECONDS)
+    except BaseException as exc:
+        # SIGTERM first, so herdr-send's EXIT trap removes its temp file; SIGKILL whatever of the group is left.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                proc.poll()
+                os.killpg(proc.pid, 0)
+                time.sleep(0.05)
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return f"woy-relay timed out after {RELAY_TIMEOUT_SECONDS} s, delivery unconfirmed"
+        raise
+    if proc.returncode == 0:
+        return None
+    lines = [line.strip() for line in err.decode(errors="replace").splitlines() if line.strip()]
+    return f"woy-relay exited {proc.returncode}, delivery unconfirmed: {lines[-1] if lines else 'no output'}"
+
+
+def _pending_answer(item: WaitingItem, text: str, now: float, images: tuple[str, ...]) -> PendingAnswer:
+    return PendingAnswer(
+        id=item.id,
+        text=text,
+        created_at=now,
+        pane_id=item.pane_id,
+        conversation_id=item.conversation_id,
+        cwd=item.cwd,
+        images=images,
+    )
+
+
+def answer_item(
+    item_id: str,
+    *,
+    choice: str | None = None,
+    note: str | None = None,
+    note_alone: bool = False,
+    images: tuple[str, ...] = (),
+) -> tuple[WaitingItem, str, str]:
+    """Answer an item and deliver it immediately if idle, or queue for Stop/PreInvocation hook.
+
+    A pressed option with no note or image on an item with a route goes through woy-relay instead; the item's own
+    agent then reads a notice on its next turn. Any other answer to a routed item, or a relay that fails, is
+    delivered as usual with a line saying why it was not relayed.
+
+    Returns (item, formatted_message, delivery_mode) where delivery_mode is
+    'queued' (delivered by a harness hook or plugin watcher) or 'relayed to <agent>'.
+    """
+    cleaned_id = clean_text(item_id)
+    if cleaned_id is None:
+        raise ValueError("item id is required")
+    cleaned_images = tuple(p for p in (clean_text(i) for i in images) if p is not None)
+    cleaned_choice = clean_text(choice)
+
+    now = time.time()
+    target: WaitingItem | None = None
+    open_count = 0
+    message = ""
+    why: str | None = None
+    with _locked_state(now) as (path, state):
+        remaining: list[WaitingItem] = []
+        for item in state.items:
+            if item.id == cleaned_id and target is None:
+                target = item
+            else:
+                remaining.append(item)
+        if target is None:
+            raise KeyError(f"no item {cleaned_id} on the pane")
+        message = format_answer_message(
+            target,
+            choice=choice,
+            note=note,
+            note_alone=note_alone,
+            images=cleaned_images,
+        )
+        state.items = remaining
+        if target.route is not None:
+            if cleaned_choice is None:
+                why = "the user answered without picking an option"
+            elif clean_text(note) is not None or cleaned_images:
+                why = "the user added a note or an image"
+        if target.route is None or why is not None:
+            if target.route is not None:
+                message = f"{message}\nRouted to {target.route.agent}, not relayed: {why}."
+            state.pending_answers.append(_pending_answer(target, message, now, cleaned_images))
+        _save_unlocked(path, state)
+        if target.pane_id is not None:
+            open_count = count_for_pane(state.items, target.pane_id)
+
+    if target.route is not None and cleaned_choice is not None and why is None:
+        # The item is already off the list: whatever stops the relay, the answer goes to the item's agent.
+        interrupted: BaseException | None = None
+        try:
+            sync_herdr_pane(target.pane_id, open_count)
+            why = _relay(target, target.route, cleaned_choice)
+        except Exception as exc:
+            why = f"the relay failed ({type(exc).__name__}), delivery unconfirmed"
+        except BaseException as exc:
+            interrupted = exc
+            why = f"the relay was interrupted ({type(exc).__name__}), delivery unconfirmed"
+        with _locked_state() as (path, state):
+            if why is None:
+                _queue_notice(
+                    state,
+                    target,
+                    f'The user picked "{cleaned_choice}" on the {_item_head(target)}; '
+                    f"woy-relay delivered it to {target.route.agent}",
+                    time.time(),
+                )
+            else:
+                message = f"{message}\nRouted to {target.route.agent}, not relayed: {why}."
+                state.pending_answers.append(_pending_answer(target, message, time.time(), cleaned_images))
+            _save_unlocked(path, state)
+        if why is None:
+            return target, message, f"relayed to {target.route.agent}"
+        if interrupted is not None:
+            raise interrupted
+    else:
+        sync_herdr_pane(target.pane_id, open_count)
+
+    return target, message, "queued"
+
+
+def drain_pending_answers(
+    *,
+    conversation_id: str | None = None,
+    pane_id: str | None = None,
+) -> list[PendingAnswer]:
+    """Pop all pending answers matching conversation_id or pane_id."""
+    if conversation_id is None and pane_id is None:
+        return []
+    drained: list[PendingAnswer] = []
+    with _locked_state() as (path, state):
+        kept: list[PendingAnswer] = []
+        for ans in state.pending_answers:
+            matches = (
+                (conversation_id is not None and ans.conversation_id == conversation_id)
+                or (
+                    ans.conversation_id is None
+                    and pane_id is not None
+                    and ans.pane_id == pane_id
+                )
+            )
+            if matches:
+                drained.append(ans)
+            else:
+                kept.append(ans)
+        if drained:
+            state.pending_answers = kept
+            _save_unlocked(path, state)
+    return drained
+
+
+def _item_head(item: WaitingItem) -> str:
+    return f'"{TITLE}" pane: {item.title} [{item.id}]'
+
+
+def _queue_notice(state: StoreState, item: WaitingItem, text: str, now: float) -> None:
+    state.pending_notices.append(
+        PendingNotice(
+            id=item.id,
+            text=text,
+            created_at=now,
+            pane_id=item.pane_id,
+            conversation_id=item.conversation_id,
+        )
+    )
+
+
+def dismiss_item(item_id: str) -> WaitingItem | None:
+    """Remove an item the user dismissed without answering, and tell the agent on its next turn."""
+    cleaned_id = clean_text(item_id)
+    if cleaned_id is None:
+        return None
+    now = time.time()
+    removed: WaitingItem | None = None
+    open_count = 0
+    with _locked_state(now) as (path, state):
+        removed = next((item for item in state.items if item.id == cleaned_id), None)
+        if removed is None:
+            return None
+        state.items = [item for item in state.items if item is not removed]
+        _queue_notice(state, removed, f"The user dismissed without answering on the {_item_head(removed)}", now)
+        _save_unlocked(path, state)
+        if removed.pane_id is not None:
+            open_count = count_for_pane(state.items, removed.pane_id)
+    sync_herdr_pane(removed.pane_id, open_count)
+    return removed
+
+
+def _watch_stopped_text(item: WaitingItem) -> str:
+    return f"Watch stopped before it exited; the item stays on the {_item_head(item)}"
+
+
+def finish_watch(item_id: str, owner_id: str, exit_code: int | None) -> WaitingItem | None:
+    """Apply the end of an item's watched task, and tell the agent on its next turn. Returns the item as it ends up.
+
+    `exit_code` is None when the task was stopped or killed: the item stays, marked stopped. An exit code in
+    `dismiss_on`, or any exit code when the item lists none, removes the item; any other leaves it open.
+    Does nothing when the item is gone or the watch already ended.
+    """
+    now = time.time()
+    removed = False
+    with _locked_state(now) as (path, state):
+        index = next(
+            (
+                i
+                for i, item in enumerate(state.items)
+                if item.id == item_id and item.watch_state == WATCH_RUNNING and item.watch_owner == owner_id
+            ),
+            None,
+        )
+        if index is None:
+            return None
+        item = state.items[index]
+        codes = item.dismiss_on
+        if exit_code is not None and (exit_code < 0 or exit_code in _KILLED_EXIT_CODES) and (
+            codes is None or exit_code not in codes
+        ):
+            exit_code = None
+        if exit_code is None:
+            ended = replace(item, watch_state=WATCH_STOPPED)
+            state.items[index] = ended
+            text = _watch_stopped_text(item)
+        elif codes is None or exit_code in codes:
+            ended = replace(item, watch_state=WATCH_EXITED, watch_exit_code=exit_code)
+            del state.items[index]
+            removed = True
+            text = f"Watch exited with code {exit_code}; the item left the {_item_head(item)}"
+        else:
+            ended = replace(item, watch_state=WATCH_EXITED, watch_exit_code=exit_code)
+            state.items[index] = ended
+            text = f"Watch exited with code {exit_code}; the item stays on the {_item_head(item)}"
+        _queue_notice(state, item, text, now)
+        _save_unlocked(path, state)
+        open_count = count_for_pane(state.items, item.pane_id) if item.pane_id is not None else 0
+    if removed:
+        sync_herdr_pane(item.pane_id, open_count)
+    return ended
+
+
+def drain_notices(
+    *,
+    conversation_id: str | None = None,
+    pane_id: str | None = None,
+) -> list[PendingNotice]:
+    """Pop the notices for conversation_id, or for pane_id when a notice has no conversation."""
+    if conversation_id is None and pane_id is None:
+        return []
+    with _locked_state() as (path, state):
+        changed = _stop_orphaned_watches(state, time.time())
+        drained: list[PendingNotice] = []
+        kept: list[PendingNotice] = []
+        for notice in state.pending_notices:
+            matches = (conversation_id is not None and notice.conversation_id == conversation_id) or (
+                notice.conversation_id is None and pane_id is not None and notice.pane_id == pane_id
+            )
+            (drained if matches else kept).append(notice)
+        if drained:
+            state.pending_notices = kept
+            changed = True
+        if changed:
+            _save_unlocked(path, state)
+    return drained
+
+
+def watch_status_line(item: WaitingItem) -> str | None:
+    """The line the pane shows under a watched item."""
+    if item.watch_state == WATCH_RUNNING:
+        codes = item.dismiss_on
+        when = "ends" if codes is None else "exits " + " or ".join(str(code) for code in codes)
+        return f"clears itself when its watch {when}"
+    if item.watch_state == WATCH_EXITED:
+        return f"watch exited {item.watch_exit_code}"
+    if item.watch_state == WATCH_STOPPED:
+        return "watch stopped"
+    return None
+
+
+def _owner_locks_dir() -> Path:
+    return state_file_path().parent / "watch-owners"
+
+
+def _owner_lock_path(owner_id: str) -> Path:
+    return _owner_locks_dir() / f"{owner_id}.lock"
+
+
+def _owner_alive(owner_id: str | None) -> bool:
+    """Whether the WatchPoller `owner_id` still runs: it holds its lock file until it closes or its process dies."""
+    if owner_id is None:
+        return False
+    path = _owner_lock_path(owner_id)
+    try:
+        lock_file = path.open("r", encoding="utf-8")
+    except OSError:
+        return False
+    with lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        path.unlink(missing_ok=True)
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    return False
+
+
+def _stop_orphaned_watches(state: StoreState, now: float) -> bool:
+    """Mark stopped every running watch whose WatchPoller is gone. Returns whether anything changed."""
+    alive: dict[str | None, bool] = {}
+    changed = False
+    for index, item in enumerate(state.items):
+        if item.watch_state != WATCH_RUNNING:
+            continue
+        if item.watch_owner not in alive:
+            alive[item.watch_owner] = _owner_alive(item.watch_owner)
+        if alive[item.watch_owner]:
+            continue
+        state.items[index] = replace(item, watch_state=WATCH_STOPPED)
+        _queue_notice(state, item, _watch_stopped_text(item), now)
+        changed = True
+    return changed
+
+
+def running_watches(*, owner_id: str | None = None, conversation_id: str | None = None) -> list[WaitingItem]:
+    """The items whose watch still runs, of one WatchPoller or one conversation when given."""
+    with _locked_state() as (_path, state):
+        return [
+            item
+            for item in state.items
+            if item.watch_state == WATCH_RUNNING
+            and (owner_id is None or item.watch_owner == owner_id)
+            and (conversation_id is None or item.conversation_id == conversation_id)
+        ]
+
+
+@dataclass(frozen=True)
+class WatchEnd:
+    """How a watched background task ended: its exit code, or None when it was stopped or killed."""
+
+    exit_code: int | None
+
+
+def apply_watch_ends(items: list[WaitingItem], task_end: Callable[[WaitingItem], WatchEnd | None]) -> int:
+    """Apply the end of each item's task that has ended, on behalf of the WatchPoller that owns it.
+
+    Returns how many watches ended. A task whose end cannot be read yet counts as still running.
+    """
+    ended = 0
+    for item in items:
+        try:
+            end = task_end(item)
+        except (OSError, ValueError):
+            continue
+        if end is not None and item.watch_owner is not None:
+            finish_watch(item.id, item.watch_owner, end.exit_code)
+            ended += 1
+    return ended
+
+
+def _sweep_dead_owner_locks(own: str) -> None:
+    """Remove the lock files of WatchPollers whose process died, whether or not they left a watch running."""
+    try:
+        names = [entry.name for entry in os.scandir(_owner_locks_dir()) if entry.name.endswith(".lock")]
+    except FileNotFoundError:
+        return
+    for name in names:
+        owner_id = name.removesuffix(".lock")
+        if owner_id != own:
+            _owner_alive(owner_id)
+
+
+class WatchPoller:
+    """Polls the harness's own background tasks that this session's items watch, and applies each end to its item.
+
+    waiting-on-you never starts a task: the agent starts it with its own tools, so the harness's approvals and
+    hooks apply. `task_end` reads how a task ended from what the harness leaves on disk, and returns None while
+    it runs. The poller holds a lock file while it lives, so `list_items` can tell when its process died and
+    mark its watches stopped. Starting and closing a poller also removes the lock files of pollers that died.
+    Its thread runs only while it has a running watch: call `start` after each add.
+    """
+
+    def __init__(self, task_end: Callable[[WaitingItem], WatchEnd | None]) -> None:
+        self.owner_id = secrets.token_hex(8)
+        self._lock_path = _owner_lock_path(self.owner_id)
+        # Under the state lock, so a sweep never sees this lock file between its creation and its flock.
+        with _locked_state():
+            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            self._lock_file = self._lock_path.open("a+", encoding="utf-8")
+            fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX)
+            _sweep_dead_owner_locks(self.owner_id)
+        self._task_end = task_end
+        self._polling = threading.Lock()
+        self._guard = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._wanted = False
+        self._closed = threading.Event()
+
+    def start(self) -> None:
+        """Poll until no watch of this poller runs; call it after adding a watch."""
+        with self._guard:
+            self._wanted = True
+            if self._thread is None and not self._closed.is_set():
+                self._thread = threading.Thread(target=self._run, name="woy-watch-poller", daemon=True)
+                self._thread.start()
+
+    def _run(self) -> None:
+        while not self._closed.wait(WATCH_POLL_SECONDS):
+            with self._guard:
+                self._wanted = False
+            try:
+                running = self.poll()
+            except Exception:
+                _LOGGER.warning("waiting-on-you: polling watched tasks failed; retrying", exc_info=True)
+                running = True
+            with self._guard:
+                # A `start` during the poll sets `_wanted`, so a watch added meanwhile is never left unpolled.
+                if not running and not self._wanted:
+                    self._thread = None
+                    return
+
+    def poll(self) -> bool:
+        """Apply the end of every watched task that has ended. Returns whether a watch still runs."""
+        with self._polling:
+            running = running_watches(owner_id=self.owner_id)
+            return apply_watch_ends(running, self._task_end) < len(running)
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Stop polling: each watch whose task has not ended reads as stopped, since its session is ending."""
+        self._closed.set()
+        with self._guard:
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+        try:
+            self.poll()
+            for item in running_watches(owner_id=self.owner_id):
+                finish_watch(item.id, self.owner_id, None)
+        except OSError:
+            _LOGGER.warning("waiting-on-you: could not mark this session's watches stopped", exc_info=True)
+        with _locked_state():
+            _sweep_dead_owner_locks(self.owner_id)
+            self._lock_path.unlink(missing_ok=True)
+            self._lock_file.close()
+
+
+def current_herdr_pane() -> tuple[str | None, str | None]:
+    """Return (pane_id, conversation_id) for the originating or focused herdr pane."""
+    # Herdr sets HERDR_ACTIVE_PANE_ID to the pane that was focused before spawning a
+    # keys.command binding (e.g. type = "pane" or type = "popup"). Prefer it over
+    # `herdr pane current`, which points at the temporary overlay pane itself.
+    active_pane = clean_text(os.environ.get("HERDR_ACTIVE_PANE_ID"))
+    if active_pane is not None:
+        return active_pane, _herdr_pane_conversation_id(active_pane)
+
+    herdr = _herdr_bin()
+    if herdr is None:
+        return clean_text(os.environ.get("HERDR_PANE_ID")), clean_text(
+            os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        )
+    try:
+        proc = subprocess.run(
+            [herdr, "pane", "current"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if proc.returncode != 0:
+        return None, None
+    try:
+        parsed: object = json.loads(proc.stdout)
+    except ValueError:
+        return None, None
+    if not isinstance(parsed, dict):
+        return None, None
+    result = parsed.get("result")
+    if not isinstance(result, dict):
+        return None, None
+    pane = result.get("pane")
+    if not isinstance(pane, dict):
+        return None, None
+    pane_id = clean_text(pane.get("pane_id"))
+    conv_id: str | None = None
+    session = pane.get("agent_session")
+    if isinstance(session, dict):
+        conv_id = clean_text(session.get("value"))
+    return pane_id, conv_id

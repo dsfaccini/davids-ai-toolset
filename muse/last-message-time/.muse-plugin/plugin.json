@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "name": "last-message-time",
+  "displayName": "Last Message Time",
+  "version": "0.1.0",
+  "description": "On session resume, reports when the last message in the session was sent, when it is over 15 minutes old.",
+  "compat": {
+    "source": "native",
+    "manifestDir": ".muse-plugin"
+  },
+  "capabilities": {
+    "skills": [],
+    "commands": [],
+    "hooks": [
+      {
+        "id": "session-start",
+        "event": "SessionStart",
+        "command": [
+          "sh",
+          "hooks/session-start.sh"
+        ],
+        "timeoutMs": 10000
+      }
+    ],
+    "mcpServers": [],
+    "reminders": []
+  }
+}
