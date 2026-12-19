@@ -372,7 +372,7 @@ class PaxWaitingOnYouTest(unittest.TestCase):
             conversation_id="pax-conv-1",
         )
         listed = cmd.handler(["list"])
-        self.assertIn(item.id, listed)
+        self.assertIn(f"{store.created_line(item)} [{item.id}] Pick environment", listed)
         self.assertIn("staging, prod", listed)
 
         img = self.tmp / "env.png"

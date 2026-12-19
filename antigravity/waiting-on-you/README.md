@@ -68,6 +68,8 @@ An answer can go straight to another agent. `add` takes `route` on an item with 
 
 ## TUI keys
 
+The selected item opens with the local date and time it was added, to the minute; `list` puts that time before each id.
+
 - `↑`/`↓` or `j`/`k`: select item
 - `Enter`: mark done (or pick first option / prompt for text answer)
 - `1`-`9`: pick numbered option

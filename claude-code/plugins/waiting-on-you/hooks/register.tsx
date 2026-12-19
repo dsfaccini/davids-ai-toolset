@@ -188,6 +188,14 @@ const settle = (list: readonly WaitingItem[], ends: ReadonlyMap<string, TaskEnd>
   return { left, notes }
 }
 
+const pad = (value: number): string => String(value).padStart(2, '0')
+
+// When the item was added, in local time to the minute.
+const createdLine = (ms: number): string => {
+  const at = new Date(ms)
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`
+}
+
 const watchLine = (item: WaitingItem): string | undefined =>
   item.watch === undefined
     ? undefined
@@ -617,7 +625,8 @@ export const register: Register = on => {
     if (ended !== undefined) {
       return { deny: `task ${item.watch} already ${describeEnd(ended)}; add the item without watch if the user still needs to act` }
     }
-    await update($, items, list => [...list, item], { lasts: 'transcript' })
+    const createdAt = await $.clock.now()
+    await update($, items, list => [...list, { ...item, createdAt }], { lasts: 'transcript' })
     void $.ui.open({ id: PANE, title: TITLE })
 
     return {
@@ -678,6 +687,7 @@ export const register: Register = on => {
         )}
         {list.map(item => (
           <Box flexDirection="column" marginTop={1}>
+            {item.createdAt !== undefined && <Text dimColor>{createdLine(item.createdAt)}</Text>}
             <Box justifyContent="space-between" columnGap={1}>
               <Text bold>{item.title}</Text>
               <Button

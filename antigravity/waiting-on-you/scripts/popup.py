@@ -345,6 +345,9 @@ def _draw_tui(
                     pass
                 y += 1
 
+    created = store.created_line(current)
+    if created is not None:
+        put_wrapped(created, curses.A_DIM)
     put_wrapped(current.title, curses.A_BOLD)
     if current.detail is not None:
         y += 1
@@ -655,7 +658,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         for item in items:
             pane_tag = f" ({item.pane_id})" if item.pane_id else ""
-            print(f"[{item.id}] {item.title}{pane_tag}")
+            created = store.created_line(item)
+            print(f"{created + ' ' if created else ''}[{item.id}] {item.title}{pane_tag}")
             if item.detail:
                 print(f"    {item.detail}")
             if item.options:

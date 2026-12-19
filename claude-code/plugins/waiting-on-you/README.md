@@ -41,6 +41,7 @@ The plugin adds a short rule to the system prompt of every session offered `add`
 - Clicks register in the fullscreen layout. From the keyboard, ctrl+x then tab moves into the pane; Tab and Shift+Tab move between buttons and fields, Up and Down scroll, and Enter presses.
 - While a question or a permission prompt is open, buttons still work, and a click on a note field lets you type in it. Esc gives the keys back to the dialog. Pasted text always goes to the dialog.
 - A Markdown table in an item's detail that is wider than the pane shows as one bullet per row, since the terminal can't scroll a pane sideways.
+- Each item opens with the local date and time it was added, to the minute. An item rebuilt from the transcript, as in a session continued under a new id, has no time to show.
 - Unanswered items stay in the transcript, so they come back on resume, compaction, fork, and backgrounding.
 - Subagents are not offered the tools: an answer goes to the main session, which a subagent never reads.
 - Answers land in the transcript, so never use it for a secret.

@@ -99,7 +99,7 @@ const engine = (
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: sessionId }))
   on('session.messages', () => ({ value: messages }))
-  let now = 10_000_000_000
+  let now = CLOCK_START
   on('clock.now', () => ({ value: now }))
   on('process.run', (_, e) => {
     commands.push(e.argv)
@@ -111,6 +111,17 @@ const engine = (
 
   return { submitted, contexts, opened, closed, stored, commands }
 }
+
+// The stubbed clock's first reading, and that time as the pane writes it: local, to the minute.
+const CLOCK_START = 10_000_000_000
+const STARTED = new Date(CLOCK_START).toLocaleString('sv-SE', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+})
+const MINUTE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/
 
 // The JSON a `woy-relay <hex>` argv carries.
 const relayed = (argv: readonly string[] | undefined) => {
@@ -153,6 +164,7 @@ test('an added item shows in the band and pane; done tells the agent', async ($,
   await band.unmount()
 
   const pane = await mountPane($)
+  expect((await pane.find({ type: 'Text', text: MINUTE }))?.text).toBe(STARTED)
   expect((await pane.find({ type: 'Text', text: /SD card/ }))?.text).toBe('Plug in the SD card')
   await pane.press({ key: 'abc123' })
 
@@ -353,6 +365,7 @@ test('a resumed session with transcript-kept items opens the pane right away', a
   expect(opened).toEqual(['waiting-on-you'])
   const pane = await mountPane($)
   expect((await pane.find({ type: 'Text', text: /Approve the deploy/ }))?.text).toBe('Approve the deploy')
+  expect((await pane.find({ type: 'Text', text: MINUTE }))?.text).toBe(STARTED)
   await pane.unmount()
 })
 
@@ -407,6 +420,8 @@ test('a session continued under a new id recovers open items by replaying sessio
   expect(await pane.find({ type: 'Text', text: /Resolved item/ })).toBeUndefined()
   expect(await pane.find({ type: 'Text', text: /Denied add/ })).toBeUndefined()
   expect((await pane.find({ type: 'Text', text: /Upgrade the server/ }))?.text).toBe('Upgrade the server now?')
+  // A transcript row carries no time, so a replayed item shows none.
+  expect(await pane.find({ type: 'Text', text: MINUTE })).toBeUndefined()
   await pane.press({ key: 'fwd001-0' })
 
   expect(submitted).toEqual(['The user picked "Later" on the "Waiting on you" pane: Upgrade the server now? [fwd001]'])

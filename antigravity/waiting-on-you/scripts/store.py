@@ -136,6 +136,13 @@ class WaitingItem:
         )
 
 
+def created_line(item: WaitingItem) -> str | None:
+    """When the item was added, in local time to the minute; None for an item stored without that time."""
+    if item.created_at <= 0:
+        return None
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(item.created_at))
+
+
 @dataclass(frozen=True)
 class PendingAnswer:
     id: str

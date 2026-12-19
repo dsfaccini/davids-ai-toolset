@@ -436,8 +436,7 @@ class WaitingOnYouTest(unittest.TestCase):
             timeout=10,
             check=True,
         )
-        self.assertIn(item.id, listed.stdout)
-        self.assertIn("Pick deploy target", listed.stdout)
+        self.assertIn(f"{store.created_line(item)} [{item.id}] Pick deploy target", listed.stdout)
 
         answered = subprocess.run(
             [
@@ -832,6 +831,11 @@ class WaitingOnYouTest(unittest.TestCase):
         )
         self.assertIsNone(store.watch_status_line(store.add_item(title="Plain")))
 
+    def test_created_line_is_local_time_to_the_minute(self) -> None:
+        item = store.add_item(title="Plain")
+        self.assertEqual(store.created_line(item), datetime.fromtimestamp(item.created_at).strftime("%Y-%m-%d %H:%M"))
+        self.assertIsNone(store.created_line(store.WaitingItem(id="old001", title="Stored without a time")))
+
     def test_shell_reported_kill_reads_as_stopped_unless_listed(self) -> None:
         poller = self._poller()
         stopped = self._watched(poller, "A", "task-1")
@@ -1027,6 +1031,7 @@ class WaitingOnYouTest(unittest.TestCase):
         )
         win = self._run_fake_tui([ord("q")])
         self.assertIn("clears itself when its watch exits 0", win.texts)
+        self.assertLess(win.texts.index(store.created_line(item)), win.texts.index("Approve passkey"))
 
         listed = subprocess.run(
             [sys.executable, str(SCRIPTS_DIR / "popup.py"), "list", "--all"],

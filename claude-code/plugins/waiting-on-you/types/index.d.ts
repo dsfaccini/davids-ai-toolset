@@ -13,6 +13,8 @@ export type WaitingItem = {
   unblocks?: string
   options?: string[]
   textAnswer?: boolean
+  // When add ran, in ms since the epoch; absent on an item rebuilt from the transcript.
+  createdAt?: number
   // The id of the background task whose exit clears the item.
   watch?: string
   // The exit codes that clear it; absent, any exit does.
