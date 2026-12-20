@@ -326,6 +326,52 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertEqual(len(pending), 1)
         self.assertIn("Not sent straight", pending[0].text)
 
+    def test_find_links_trims_trailing_punctuation(self) -> None:
+        self.assertEqual(popup._find_links("see https://example.com/a?b=1."), [(4, 29, "https://example.com/a?b=1")])
+        self.assertEqual(popup._find_links("(https://example.com/a)"), [(1, 22, "https://example.com/a")])
+        self.assertEqual(popup._find_links("no links here"), [])
+        two = popup._find_links("https://a.example/1 and https://b.example/2")
+        self.assertEqual([url for _s, _e, url in two], ["https://a.example/1", "https://b.example/2"])
+
+    def test_link_spans_emitted_per_wrapped_fragment(self) -> None:
+        import io
+        from unittest import mock as _mock
+
+        out = io.StringIO()
+        span = (8, 28, "https://example.com/abcdefghij", "https://example.com/abcdefghij", 0)
+        with _mock.patch("sys.stdout", out):
+            popup._emit_link_spans([span], 20)
+        emitted = out.getvalue()
+        self.assertEqual(emitted.count("\x1b]8;;https://example.com/abcdefghij\x07"), 2)
+        self.assertIn("\x1b[1;9H", emitted)
+        self.assertIn("\x1b[2;1H", emitted)
+
+    def test_sgr_for_attr_survives_the_italic_bit(self) -> None:
+        # macOS curses defines A_ITALIC as 1<<31, past the C int pair_number parses: an emphasized link
+        # span raised OverflowError there and crashed the TUI when its item was drawn on navigation.
+        italic = getattr(curses, "A_ITALIC", 0)
+        if not italic or italic < 2**31:
+            self.skipTest("A_ITALIC does not overflow a C int on this platform")
+        self.assertEqual(
+            popup._sgr_for_attr(italic | curses.A_BOLD | curses.A_UNDERLINE), "\x1b[0;1;3;4m"
+        )
+
+    def test_tui_records_label_and_bare_link_spans(self) -> None:
+        item = store.add_item(
+            title="Links",
+            detail="See [the docs](https://example.com/docs) or https://example.com/plain today",
+            conversation_id="conv-links",
+            markdown=True,
+        )
+        spans: list[tuple[int, int, str, str, int]] = []
+        win = _FakeWindow([])
+        with mock.patch.object(curses, "color_pair", return_value=0):
+            popup._draw_tui(win, [item], 0, {}, {}, show_all=False, pane_id="w1:p1", flash="", link_spans_out=spans)  # type: ignore[arg-type]
+        urls = [url for _s, _e, url, _t, _a in spans]
+        self.assertIn("https://example.com/docs", urls)
+        self.assertIn("https://example.com/plain", urls)
+        self.assertTrue(any(span[3] == "the docs" for span in spans))
+
     def test_answer_formatting_matches_claude_plugin(self) -> None:
         action = store.add_item(title="Plug in SD card", conversation_id="conv-1")
         self.assertEqual(
@@ -794,6 +840,36 @@ class WaitingOnYouTest(unittest.TestCase):
         win2 = self._run_fake_tui([ord("a"), ord("\n")])
         self.assertEqual(win2.getch_calls, 2)
         self.assertEqual(store.list_items(all_panes=True), [])
+
+    def test_tui_raw_arrow_sequences_navigate(self) -> None:
+        # A terminal or herdr can send arrows as raw CSI/SS3 sequences that terminfo keypad translation does
+        # not turn into KEY_UP/KEY_DOWN (normal-mode CSI under xterm-256color). The TUI must navigate on
+        # those sequences and stay open, not swallow them or read a split sequence as a lone Esc.
+        first = store.add_item(title="First", conversation_id="conv-arrows")
+        second = store.add_item(title="Second", conversation_id="conv-arrows")
+        self._run_fake_tui([27, ord("\n"), ord("q")], wch_events=["[", "B"])  # CSI Down, then Enter answers Second.
+        self.assertEqual([i.id for i in store.list_items(all_panes=True)], [first.id])
+        pending = store.drain_pending_answers(conversation_id="conv-arrows")
+        self.assertEqual(len(pending), 1)
+        self.assertIn(second.id, pending[0].text)
+
+        store.resolve_item(first.id)
+        first = store.add_item(title="First2", conversation_id="conv-arrows2")
+        second = store.add_item(title="Second2", conversation_id="conv-arrows2")
+        self._run_fake_tui([27, ord("\n"), ord("q")], wch_events=["[", "A"])  # CSI Up wraps to Second.
+        self.assertEqual([i.id for i in store.list_items(all_panes=True)], [first.id])
+        pending = store.drain_pending_answers(conversation_id="conv-arrows2")
+        self.assertEqual(len(pending), 1)
+        self.assertIn(second.id, pending[0].text)
+
+        store.resolve_item(first.id)
+        first = store.add_item(title="First3", conversation_id="conv-arrows3")
+        second = store.add_item(title="Second3", conversation_id="conv-arrows3")
+        self._run_fake_tui([27, ord("\n"), ord("q")], wch_events=["O", "B"])  # SS3 Down, then Enter answers Second.
+        self.assertEqual([i.id for i in store.list_items(all_panes=True)], [first.id])
+        pending = store.drain_pending_answers(conversation_id="conv-arrows3")
+        self.assertEqual(len(pending), 1)
+        self.assertIn(second.id, pending[0].text)
 
     def test_tui_option_backspace_deletes_a_word_and_a_lone_esc_still_cancels_or_closes(self) -> None:
         item = store.add_item(title="Pick", options=("first", "second"), conversation_id="conv-keys")

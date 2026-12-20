@@ -15,6 +15,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -124,6 +125,11 @@ def _paste_clipboard_image(out_dir: Path | None = None) -> tuple[str | None, str
 
 # The keys of one escape sequence, paste or dictation burst arrive within this window. A person's next keypress does not.
 _BURST_MS = 30
+# After Esc, herdr or the terminal may forward the rest of an arrow-key sequence in later chunks, well after the
+# burst window above, at any byte boundary. Waiting this long for each following key keeps a split arrow from
+# reading as a lone Esc, which would close the popup; a lone Esc has already waited out ESCDELAY in keypad
+# mode, so a genuine Esc press closes about a second later, as it did before ESCDELAY was bounded.
+_ESC_FIRST_MS = 1000
 _PASTE_START = "[200~"
 _PASTE_END = "\x1b[201~"
 
@@ -138,14 +144,34 @@ def _key_within(stdscr: curses.window, wait_ms: int, resume_ms: int) -> str | in
         stdscr.timeout(resume_ms)
 
 
-def _escape_sequence(stdscr: curses.window, resume_ms: int) -> str | int | None:
+def _key_log(message: str) -> None:
+    # Debug aid for key handling in the field (WAITING_ON_YOU_KEY_LOG=/path/to/log): records list-view keys and
+    # escape-sequence parses, so a popup that closes on a keypress can be diagnosed after its pane is gone.
+    path = store.clean_text(os.environ.get("WAITING_ON_YOU_KEY_LOG"))
+    if path is None:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+def _escape_sequence(
+    stdscr: curses.window, resume_ms: int, first_ms: int = _BURST_MS
+) -> str | int | None:
     """What followed an Esc: None for an Esc press on its own, DEL or KEY_BACKSPACE for Option+Backspace, "[200~" and
-    the pasted text for a bracketed paste, or the rest of any other sequence."""
-    first = _key_within(stdscr, _BURST_MS, resume_ms)
+    the pasted text for a bracketed paste, or the rest of any other sequence. An SS3 sequence (an arrow key sent
+    in application-cursor mode) comes back whole as "OA"/"OB"/...; `first_ms` bounds the wait for every following
+    key of the sequence, so a sequence forwarded in split chunks still parses whole."""
+    first = _key_within(stdscr, first_ms, resume_ms)
+    if first == "O":
+        final = _key_within(stdscr, first_ms, resume_ms)
+        return "O" + final if isinstance(final, str) else "O"
     if first != "[":
         return first
     seq = "["
-    while (key := _key_within(stdscr, _BURST_MS, resume_ms)) is not None:
+    while (key := _key_within(stdscr, first_ms, resume_ms)) is not None:
         seq += key if isinstance(key, str) else ""
         if seq == _PASTE_START:
             while not seq.endswith(_PASTE_END) and (key := _key_within(stdscr, -1, resume_ms)) is not None:
@@ -154,6 +180,25 @@ def _escape_sequence(stdscr: curses.window, resume_ms: int) -> str | int | None:
         if "@" <= seq[-1] <= "~":
             return seq
     return seq
+
+
+def _navigation_for_escape(seq: str | int | None) -> str | None:
+    """The list action an escape sequence names: "up"/"down" for an arrow (CSI or SS3, with or without modifiers),
+    "pgup"/"pgdn" for PageUp/PageDown, None for any other sequence. Keypad translation turns only the sequences
+    in this TERM's terminfo into KEY_* codes (SS3 arrows under xterm-256color); a terminal or herdr sending the
+    normal-mode CSI forms reaches the TUI as raw sequences instead, and must still navigate."""
+    if not isinstance(seq, str):
+        return None
+    ss3 = re.fullmatch(r"O([A-D])", seq)
+    if ss3:
+        return {"A": "up", "B": "down"}.get(ss3.group(1))
+    csi = re.fullmatch(r"\[(\d*)(?:;[\d:]+)?([A-Za-z~])", seq)
+    if csi is None:
+        return None
+    params, final = csi.groups()
+    if final == "~":
+        return {"5": "pgup", "6": "pgdn"}.get(params)
+    return {"A": "up", "B": "down"}.get(final)
 
 
 def _pasted_text(seq: str | int | None) -> str | None:
@@ -214,7 +259,7 @@ def _prompt_line(
                 _delete_word(buf)
                 continue
             if ch == "\x1b":
-                seq = _escape_sequence(stdscr, -1)
+                seq = _escape_sequence(stdscr, -1, first_ms=_ESC_FIRST_MS)
                 if seq is None:
                     return None
                 if seq in ("\x7f", "\b", curses.KEY_BACKSPACE) or (
@@ -283,6 +328,66 @@ _MD_QUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
 _MD_TABLE_DELIM_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
 _MD_STRONG_RE = re.compile(r"\*\*[^*\n]+?\*\*")
 _MD_LINK_RE = re.compile(r"\[[^\]]*\]\([^)\s]+")
+
+
+_MD_BARE_URL_RE = re.compile(r"https?://[^\s<>\"\'\x00-\x1f\x7f]+")
+
+
+def _find_links(text: str) -> list[tuple[int, int, str]]:
+    # Bare URLs in a segment as (start, end, url), trailing sentence punctuation trimmed.
+    found: list[tuple[int, int, str]] = []
+    for match in _MD_BARE_URL_RE.finditer(text):
+        url = match.group()
+        while url and url[-1] in ".,;:!?":
+            url = url[:-1]
+        while url.endswith(")") and url.count(")") > url.count("("):
+            url = url[:-1]
+        if url:
+            found.append((match.start(), match.start() + len(url), url))
+    return found
+
+
+def _sgr_for_attr(attr: int) -> str:
+    # The SGR sequence curses would have used for this attr, for the raw link rewrite below.
+    codes = ["0"]
+    if attr & curses.A_BOLD:
+        codes.append("1")
+    if attr & curses.A_DIM:
+        codes.append("2")
+    if getattr(curses, "A_ITALIC", 0) and attr & curses.A_ITALIC:
+        codes.append("3")
+    if attr & curses.A_UNDERLINE:
+        codes.append("4")
+    # Mask the sign bit before pair_number: A_ITALIC is 1<<31 on macOS curses, past the C int it parses,
+    # and it carries no pair bits, so clearing it cannot change the pair extracted.
+    try:
+        pair = curses.pair_number(attr & 0x7FFFFFFF)
+    except (OverflowError, curses.error):
+        pair = 0
+    if pair == 1:
+        codes.append("38;5;215")
+    elif pair == 2:
+        codes.append("36")
+    return "\x1b[" + ";".join(codes) + "m"
+
+
+def _emit_link_spans(spans: list[tuple[int, int, str, str, int]], width: int) -> None:
+    # Re-draw each link fragment between OSC 8 markers, after curses refreshed: the markers travel in
+    # the raw stream (curses would count their bytes as cells and corrupt its own layout), and the
+    # terminal keeps the span one link across the wrap, so double-click selects the whole URL.
+    out: list[str] = []
+    for start, end, url, text, attr in spans:
+        pos = start
+        offset = 0
+        while pos < end:
+            row, col = divmod(pos, width)
+            take = min(end - pos, width - col)
+            frag = text[offset:offset + take]
+            out.append(f"\x1b[{row + 1};{col + 1}H\x1b]8;;{url}\x07{_sgr_for_attr(attr)}{frag}\x1b[0m\x1b]8;;\x07")
+            pos += take
+            offset += take
+    sys.stdout.write("".join(out))
+    sys.stdout.flush()
 
 
 def _md_looks_like(text: str) -> bool:
@@ -545,6 +650,7 @@ def _draw_tui(
     pane_id: str | None,
     flash: str,
     scroll: int = 0,
+    link_spans_out: list[tuple[int, int, str, str, int]] | None = None,
 ) -> int:
     stdscr.erase()
     height, width = stdscr.getmaxyx()
@@ -674,14 +780,45 @@ def _draw_tui(
     # addnstr: a segment longer than the line (kept whole upstream) then wraps
     # at the screen edge the way terminal text does, so the terminal holds it
     # as one logical line. The next logical line starts below wherever the
-    # wrap actually ended.
+    # wrap actually ended. Link spans are recorded by cell index for the
+    # OSC 8 pass after the refresh below.
+    link_spans: list[tuple[int, int, str, str, int]] = []
     row = body_start
     for indent, segments in body[shown_scroll:shown_scroll + avail]:
+        cur_row, cur_col = row, indent
+        label_start: int | None = None
+        label_end = 0
+        label_attr = 0
+        label_parts: list[str] = []
         try:
             stdscr.move(row, indent)
             for seg_text, seg_attr in segments:
-                if seg_text:
-                    stdscr.addstr(seg_text, seg_attr)
+                if not seg_text:
+                    continue
+                seg_start = cur_row * width + cur_col
+                for span_start, span_end, url in _find_links(seg_text):
+                    link_spans.append(
+                        (seg_start + span_start, seg_start + span_end, url, seg_text[span_start:span_end], seg_attr)
+                    )
+                if seg_attr & curses.A_UNDERLINE and seg_attr & curses.A_BOLD:
+                    if label_start is None:
+                        label_start, label_attr, label_parts = seg_start, seg_attr, []
+                    label_parts.append(seg_text)
+                    label_end = seg_start + len(seg_text)
+                elif seg_text == " " and label_start is not None:
+                    label_parts.append(seg_text)
+                else:
+                    if label_start is not None and seg_attr & curses.A_DIM:
+                        label_match = re.fullmatch(r" ?\((https?://[^\s)]+)\)", seg_text)
+                        if label_match:
+                            run_text = "".join(label_parts)[:label_end - label_start]
+                            link_spans.append((label_start, label_end, label_match.group(1), run_text, label_attr))
+                    label_start, label_parts = None, []
+                stdscr.addstr(seg_text, seg_attr)
+                cur_col += len(seg_text)
+                while cur_col >= width:
+                    cur_col -= width
+                    cur_row += 1
             end_row, end_col = stdscr.getyx()
             row = end_row + (1 if end_col else 0)
         except curses.error:
@@ -703,6 +840,12 @@ def _draw_tui(
     except curses.error:
         pass
     stdscr.refresh()
+    if link_spans_out is not None:
+        link_spans_out.extend(link_spans)
+    if link_spans and isinstance(stdscr, curses.window):
+        # Link spans are a cosmetic redraw after the refresh; a failure there must never take the TUI down.
+        with contextlib.suppress(curses.error, OverflowError, OSError, ValueError):
+            _emit_link_spans(link_spans, width)
     return shown_scroll
 
 
@@ -735,6 +878,16 @@ def _answer(
 
 def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
     curses.curs_set(0)
+    # Keypad mode (on under curses.wrapper) turns SS3 arrows into KEY_UP/KEY_DOWN. Bound ESCDELAY so a lone Esc
+    # reads as one promptly, and a sequence herdr forwards in split chunks reaches _escape_sequence's longer
+    # first-key wait instead of closing the popup as a lone Esc.
+    keypad = getattr(stdscr, "keypad", None)
+    if keypad is not None:
+        keypad(True)
+    set_escdelay = getattr(curses, "set_escdelay", None)
+    if set_escdelay is not None:
+        with contextlib.suppress(curses.error):
+            set_escdelay(100)
     curses.use_default_colors()
     if curses.has_colors():
         curses.init_pair(1, 215 if curses.COLORS >= 256 else curses.COLOR_YELLOW, -1)
@@ -771,6 +924,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         if items:
             had_items = True
         elif had_items:
+            _key_log("items empty after had_items -> exit")
             return
         if not show_all and not items:
             all_items = store.list_items(all_panes=True)
@@ -804,14 +958,27 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         key = stdscr.getch()
         if key in (-1, curses.KEY_RESIZE):
             continue
+        _key_log(f"getch={key!r}")
         flash = ""
 
         if key == 27:
-            seq = _escape_sequence(stdscr, 500)
+            seq = _escape_sequence(stdscr, 500, first_ms=_ESC_FIRST_MS)
+            _key_log(f"esc seq={str(seq)[:80]!r}")
             if seq is None:
                 return
             if _pasted_text(seq) is not None:
                 flash = "Paste ignored: press [n] first to paste into a note."
+            elif items:
+                action = _navigation_for_escape(seq)
+                _key_log(f"esc action={action!r}")
+                if action == "up":
+                    selected = (selected - 1) % len(items)
+                elif action == "down":
+                    selected = (selected + 1) % len(items)
+                elif action == "pgup":
+                    scroll = max(0, scroll - max(1, stdscr.getmaxyx()[0] - 8))
+                elif action == "pgdn":
+                    scroll += max(1, stdscr.getmaxyx()[0] - 8)
             continue
         if key == ord("q"):
             return
@@ -1054,6 +1221,9 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.flush()
     try:
         curses.wrapper(lambda stdscr: _run_tui(stdscr, initial_all=bool(args.all)))
+    except Exception:
+        _key_log("traceback:\n" + traceback.format_exc())
+        raise
     finally:
         sys.stdout.write("\x1b[?2004l")
         sys.stdout.flush()
