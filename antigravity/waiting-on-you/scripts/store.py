@@ -250,7 +250,11 @@ class StoreState:
 def clean_text(value: object) -> str | None:
     if not isinstance(value, str):
         return None
-    stripped = value.strip()
+    # Drop C0 controls except tab/newline, and DEL: item text is rendered to a terminal, and a raw ESC or BEL
+    # in it would reach the terminal as an escape sequence (an OSC 52 clipboard write smuggled in a link URL).
+    stripped = "".join(
+        ch for ch in value if ch in "\t\n" or (ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    ).strip()
     return stripped if stripped else None
 
 

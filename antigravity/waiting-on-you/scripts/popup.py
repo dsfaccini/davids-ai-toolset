@@ -313,7 +313,7 @@ def _confirm(stdscr: curses.window, question: str) -> bool:
 _MD_INLINE_RE = re.compile(
     r"(?P<ticks>`+)(?P<code>.+?)(?P=ticks)"
     r"|\\(?P<esc>.)"
-    r"|(?P<bang>!)?\[(?P<link>[^\]]*)\]\((?P<url>[^)\s]+)(?:\s+[^)]*)?\)"
+    r"|(?P<bang>!)?\[(?P<link>[^\]]*)\]\((?P<url>[^\s)\x00-\x1f\x7f]+)(?:\s+[^)]*)?\)"
     r"|<(?P<auto>https?://[^>\s]+)>"
     r"|\*\*(?P<strong>.+?)\*\*|__(?P<strong2>.+?)__"
     r"|~~(?P<strike>.+?)~~"
@@ -377,13 +377,22 @@ def _emit_link_spans(spans: list[tuple[int, int, str, str, int]], width: int) ->
     # terminal keeps the span one link across the wrap, so double-click selects the whole URL.
     out: list[str] = []
     for start, end, url, text, attr in spans:
+        # Url and fragment come from item text: no control character from it may reach the raw stream, or a
+        # crafted link could end the OSC 8 marker early and smuggle in its own sequence (e.g. OSC 52).
+        safe_url = "".join(ch for ch in url if ch > " " and ch not in "\x7f<>\"'")
+        if not safe_url:
+            continue
         pos = start
         offset = 0
         while pos < end:
             row, col = divmod(pos, width)
             take = min(end - pos, width - col)
-            frag = text[offset:offset + take]
-            out.append(f"\x1b[{row + 1};{col + 1}H\x1b]8;;{url}\x07{_sgr_for_attr(attr)}{frag}\x1b[0m\x1b]8;;\x07")
+            frag = "".join(
+                " " if ch == "\t" else ch
+                for ch in text[offset:offset + take]
+                if ch == "\t" or (ch >= " " and ch != "\x7f")
+            )
+            out.append(f"\x1b[{row + 1};{col + 1}H\x1b]8;;{safe_url}\x07{_sgr_for_attr(attr)}{frag}\x1b[0m\x1b]8;;\x07")
             pos += take
             offset += take
     sys.stdout.write("".join(out))
@@ -809,7 +818,7 @@ def _draw_tui(
                     label_parts.append(seg_text)
                 else:
                     if label_start is not None and seg_attr & curses.A_DIM:
-                        label_match = re.fullmatch(r" ?\((https?://[^\s)]+)\)", seg_text)
+                        label_match = re.fullmatch(r" ?\((https?://[^\s)\x00-\x1f\x7f]+)\)", seg_text)
                         if label_match:
                             run_text = "".join(label_parts)[:label_end - label_start]
                             link_spans.append((label_start, label_end, label_match.group(1), run_text, label_attr))

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import curses
+import io
 import json
 import os
 import stat
@@ -345,6 +347,28 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertEqual(emitted.count("\x1b]8;;https://example.com/abcdefghij\x07"), 2)
         self.assertIn("\x1b[1;9H", emitted)
         self.assertIn("\x1b[2;1H", emitted)
+
+    def test_item_text_cannot_smuggle_terminal_escapes(self) -> None:
+        # Item text is rendered to the terminal: ESC/BEL in a crafted link must not survive ingestion
+        # or the raw OSC 8 emission (an OSC 52 clipboard write rode in a link URL verbatim once).
+        item = store.add_item(
+            title="Crafted\x1b]52;c;evil\x07",
+            detail="Click [here](https://example.com/\x07\x1b]52;c;UFJPVkVOUTEyMw==\x07) now\nline\ttab",
+            markdown=True,
+            conversation_id="conv-evil",
+        )
+        self.assertNotIn("\x1b", item.title)
+        self.assertNotIn("\x07", item.detail)
+        self.assertIn("\nline\ttab", item.detail)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            popup._emit_link_spans(
+                [(0, 4, "https://example.com/\x07\x1b]52;c;evil\x07", "bad\x1b]52;c;evil\x07text", 0)], 80
+            )
+        emitted = buf.getvalue()
+        self.assertNotIn("\x1b]52", emitted)
+        self.assertEqual(emitted.count("\x1b]8;;"), 2)
 
     def test_sgr_for_attr_survives_the_italic_bit(self) -> None:
         # macOS curses defines A_ITALIC as 1<<31, past the C int pair_number parses: an emphasized link
