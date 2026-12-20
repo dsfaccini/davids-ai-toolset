@@ -855,6 +855,13 @@ def _draw_tui(
         # Link spans are a cosmetic redraw after the refresh; a failure there must never take the TUI down.
         with contextlib.suppress(curses.error, OverflowError, OSError, ValueError):
             _emit_link_spans(link_spans, width)
+        # The raw emission moved the real cursor, but curses still believes it is where refresh left it.
+        # Put the real cursor back there, or the next refresh (the note prompt on the bottom line) writes
+        # at the wrong row and the screen stays desynced until a resize forces a repaint.
+        with contextlib.suppress(curses.error, OSError):
+            cursor_y, cursor_x = stdscr.getyx()
+            sys.stdout.write(f"\x1b[{cursor_y + 1};{cursor_x + 1}H")
+            sys.stdout.flush()
     return shown_scroll
 
 
