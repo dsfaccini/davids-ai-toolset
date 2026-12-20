@@ -502,6 +502,14 @@ class PaxWaitingOnYouTest(unittest.TestCase):
         assert plugin._watch_poller is not None
         plugin._watch_poller.poll()  # type: ignore[attr-defined]
 
+    def test_markdown_flag_reaches_the_store(self) -> None:
+        plugin, _received = self._plugin()
+        add_fn = self._tool(plugin, "waiting_on_you_add")
+        self.assertIn("Added as ", add_fn(title="Doc", detail="# Hi", markdown=True))
+        self.assertIn("Added as ", add_fn(title="Plain", detail="run make"))
+        by_title = {item.title: item.markdown for item in store.list_items(all_panes=True)}
+        self.assertEqual(by_title, {"Doc": True, "Plain": False})
+
     def test_routed_add_and_a_routed_answer_goes_through_woy_relay(self) -> None:
         plugin, received = self._plugin()
         add_fn = self._tool(plugin, "waiting_on_you_add")

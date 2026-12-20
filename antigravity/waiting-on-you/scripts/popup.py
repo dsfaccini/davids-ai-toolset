@@ -262,6 +262,278 @@ def _confirm(stdscr: curses.window, question: str) -> bool:
         stdscr.timeout(500)
 
 
+# Markdown rendering for items added with markdown=True. Stdlib only, like the
+# rest of this file: blocks become styled lines of (text, curses_attr) segments
+# the TUI writes out, so bold/code/links keep their marks without ANSI escapes.
+_MD_INLINE_RE = re.compile(
+    r"(?P<ticks>`+)(?P<code>.+?)(?P=ticks)"
+    r"|\\(?P<esc>.)"
+    r"|(?P<bang>!)?\[(?P<link>[^\]]*)\]\((?P<url>[^)\s]+)(?:\s+[^)]*)?\)"
+    r"|<(?P<auto>https?://[^>\s]+)>"
+    r"|\*\*(?P<strong>.+?)\*\*|__(?P<strong2>.+?)__"
+    r"|~~(?P<strike>.+?)~~"
+    r"|\*(?P<em>[^*]+?)\*|(?<![\w])_(?P<em2>[^_]+?)_(?![\w])",
+    re.DOTALL,
+)
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_MD_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_MD_HR_RE = re.compile(r"^\s*([-*_])(?:\s*\1\s*){2,}$")
+_MD_LIST_RE = re.compile(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$")
+_MD_QUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
+_MD_TABLE_DELIM_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
+_MD_STRONG_RE = re.compile(r"\*\*[^*\n]+?\*\*")
+_MD_LINK_RE = re.compile(r"\[[^\]]*\]\([^)\s]+")
+
+
+def _md_looks_like(text: str) -> bool:
+    # Plain details stay verbatim. A heading, fence, table delimiter, Markdown
+    # link, or a **bold** pair means the author wrote Markdown, flag or no flag:
+    # sessions started before the flag existed have no way to set it.
+    for line in text.splitlines():
+        if (
+            _MD_HEADING_RE.match(line.strip())
+            or _MD_FENCE_RE.match(line)
+            or ("|" in line and _MD_TABLE_DELIM_RE.match(line))
+            or _MD_LINK_RE.search(line)
+            or _MD_STRONG_RE.search(line)
+        ):
+            return True
+    return False
+
+
+def _md_inline(text: str, base: int = 0) -> list[tuple[str, int]]:
+    # One Markdown line as (text, attr) segments, markers stripped.
+    segments: list[tuple[str, int]] = []
+    pos = 0
+    for match in _MD_INLINE_RE.finditer(text):
+        if match.start() > pos:
+            segments.append((text[pos:match.start()], base))
+        if match.group("code") is not None:
+            segments.append((match.group("code"), base | curses.color_pair(2)))
+        elif match.group("esc") is not None:
+            segments.append((match.group("esc"), base))
+        elif match.group("url") is not None:
+            label = match.group("link") or ""
+            url = match.group("url")
+            if match.group("bang"):
+                segments.append((f"[{label}]", base | curses.A_DIM))
+            elif label and label != url:
+                segments.append((label, base | curses.A_UNDERLINE | curses.A_BOLD))
+                segments.append((f" ({url})", base | curses.A_DIM))
+            else:
+                segments.append((url, base | curses.A_UNDERLINE))
+        elif match.group("auto") is not None:
+            segments.append((match.group("auto"), base | curses.A_UNDERLINE))
+        elif match.group("strong") is not None or match.group("strong2") is not None:
+            inner = match.group("strong") if match.group("strong") is not None else match.group("strong2")
+            segments.extend(_md_inline(inner, base | curses.A_BOLD))
+        elif match.group("strike") is not None:
+            segments.extend(_md_inline(match.group("strike"), base | curses.A_DIM))
+        else:
+            inner = match.group("em") if match.group("em") is not None else match.group("em2")
+            segments.extend(_md_inline(inner, base | getattr(curses, "A_ITALIC", curses.A_DIM)))
+        pos = match.end()
+    if pos < len(text):
+        segments.append((text[pos:], base))
+    return [(seg_text, seg_attr) for seg_text, seg_attr in segments if seg_text]
+
+
+def _md_wrap(
+    segments: list[tuple[str, int]], width: int, first: str, rest: str
+) -> list[list[tuple[str, int]]]:
+    # Word-wrap styled segments; `first`/`rest` are the hanging-indent prefixes.
+    words: list[tuple[str, int]] = []
+    for seg_text, seg_attr in segments:
+        words.extend((word, seg_attr) for word in seg_text.split(" ") if word)
+    lines: list[list[tuple[str, int]]] = []
+    prefix = first
+    current: list[tuple[str, int]] = []
+    current_len = len(prefix)
+
+    def flush() -> None:
+        nonlocal prefix, current, current_len
+        lines.append(([(prefix, curses.A_DIM)] if prefix else []) + current)
+        prefix = rest
+        current = []
+        current_len = len(rest)
+
+    for word, attr in words:
+        while True:
+            room = max(1, width - current_len - (1 if current else 0))
+            if len(word) <= room:
+                if current:
+                    current.append((" ", curses.A_NORMAL))
+                    current_len += 1
+                current.append((word, attr))
+                current_len += len(word)
+                break
+            if current:
+                flush()
+                continue
+            # Longer than the line (a URL, a path): keep it whole on its own
+            # line. The TUI writes lines with addstr, and curses wraps at the
+            # screen edge, so the terminal keeps it one logical line:
+            # Cmd-click highlights the whole token and copying it inserts no
+            # space or newline mid-token.
+            current.append((word, attr))
+            current_len += len(word)
+            flush()
+            break
+    if current or not lines:
+        flush()
+    return lines
+
+
+def _md_cells(row: str) -> list[str]:
+    trimmed = row.strip()
+    if trimmed.startswith("|"):
+        trimmed = trimmed[1:]
+    if trimmed.endswith("|") and not trimmed.endswith("\\|"):
+        trimmed = trimmed[:-1]
+    return [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", trimmed)]
+
+
+def _md_table(lines: list[str], start: int, width: int) -> tuple[list[list[tuple[str, int]]], int]:
+    header = _md_cells(lines[start])
+    rows: list[list[str]] = []
+    end = start + 2
+    while end < len(lines) and "|" in lines[end] and lines[end].strip():
+        rows.append(_md_cells(lines[end]))
+        end += 1
+    cols = len(header)
+
+    def plain(cell: str) -> str:
+        return "".join(seg_text for seg_text, _attr in _md_inline(cell))
+
+    widths = [
+        max([len(plain(header[col]))] + [len(plain(row[col])) if col < len(row) else 0 for row in rows])
+        for col in range(cols)
+    ]
+    out: list[list[tuple[str, int]]] = []
+    if sum(widths) + 2 * (cols - 1) <= width:
+        for row_index, row in enumerate([header, *rows]):
+            segments: list[tuple[str, int]] = []
+            for col in range(cols):
+                cell = row[col] if col < len(row) else ""
+                cell_segments = _md_inline(cell, curses.A_BOLD if row_index == 0 else 0)
+                if col:
+                    segments.append(("  ", curses.A_NORMAL))
+                segments.extend(cell_segments)
+                cell_len = sum(len(seg_text) for seg_text, _attr in cell_segments)
+                if col < cols - 1 and cell_len < widths[col]:
+                    segments.append((" " * (widths[col] - cell_len), curses.A_NORMAL))
+            out.append(segments)
+    else:
+        # Wider than the pane: one bullet per row, like the Claude Code pane.
+        for row in rows:
+            parts = [
+                f"{header[col]}: {row[col]}" if col < len(header) and header[col] else row[col]
+                for col in range(cols)
+                if col < len(row) and row[col]
+            ]
+            if parts:
+                out.extend(_md_wrap(_md_inline(" · ".join(parts)), width, "- ", "  "))
+    return out, end
+
+
+def _md_lines(text: str, width: int) -> list[list[tuple[str, int]]]:
+    # Markdown source as styled lines wrapped to `width`; [] is a blank line.
+    width = max(10, width)
+    lines = text.splitlines()
+    out: list[list[tuple[str, int]]] = []
+    fence: str | None = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        fence_match = _MD_FENCE_RE.match(line)
+        if fence_match is not None and (fence is None or fence_match.group(1)[0] == fence):
+            if fence is None:
+                fence = fence_match.group(1)[0]
+            else:
+                fence = None
+            i += 1
+            continue
+        if fence is not None:
+            # Whole line as one segment: the TUI's addstr wraps it at the edge.
+            out.append([(line, curses.color_pair(2))] if line else [])
+            i += 1
+            continue
+        if not line.strip() or line.strip().startswith("<!--"):
+            out.append([])
+            i += 1
+            continue
+        heading = _MD_HEADING_RE.match(line)
+        if heading is not None:
+            level = len(heading.group(1))
+            base = curses.A_BOLD | (curses.color_pair(1) if level == 1 else 0)
+            out.extend(_md_wrap(_md_inline(heading.group(2), base), width, "", ""))
+            i += 1
+            continue
+        if _MD_HR_RE.match(line):
+            out.append([("─" * width, curses.A_DIM)])
+            i += 1
+            continue
+        if "|" in line and i + 1 < len(lines) and "|" in lines[i + 1] and _MD_TABLE_DELIM_RE.match(lines[i + 1]):
+            table_lines, i = _md_table(lines, i, width)
+            out.extend(table_lines)
+            continue
+        list_match = _MD_LIST_RE.match(line)
+        if list_match is not None:
+            indent = len(list_match.group(1).expandtabs(2))
+            marker = list_match.group(2)
+            content = list_match.group(3)
+            end = i + 1
+            while (
+                end < len(lines)
+                and lines[end].strip()
+                and len(lines[end]) - len(lines[end].lstrip()) >= indent + 2
+                and _MD_FENCE_RE.match(lines[end]) is None
+            ):
+                content += " " + lines[end].strip()
+                end += 1
+            bullet = f"{marker} " if marker[0].isdigit() else "• "
+            if content.startswith("[ ] "):
+                bullet, content = "☐ ", content[4:]
+            elif content[:4].lower() == "[x] ":
+                bullet, content = "☑ ", content[4:]
+            first = " " * indent + bullet
+            out.extend(_md_wrap(_md_inline(content), width, first, " " * len(first)))
+            i = end
+            continue
+        quote_match = _MD_QUOTE_RE.match(line)
+        if quote_match is not None:
+            parts = [quote_match.group(1)]
+            end = i + 1
+            while end < len(lines):
+                nxt = _MD_QUOTE_RE.match(lines[end])
+                if nxt is None:
+                    break
+                parts.append(nxt.group(1))
+                end += 1
+            out.extend(_md_wrap(_md_inline(" ".join(part.strip() for part in parts)), width, "│ ", "│ "))
+            i = end
+            continue
+        parts = [line.strip()]
+        end = i + 1
+        while end < len(lines):
+            nxt = lines[end]
+            if (
+                not nxt.strip()
+                or _MD_HEADING_RE.match(nxt)
+                or _MD_FENCE_RE.match(nxt)
+                or _MD_HR_RE.match(nxt)
+                or _MD_LIST_RE.match(nxt)
+                or _MD_QUOTE_RE.match(nxt)
+                or ("|" in nxt and end + 1 < len(lines) and _MD_TABLE_DELIM_RE.match(lines[end + 1]))
+            ):
+                break
+            parts.append(nxt.strip())
+            end += 1
+        out.extend(_md_wrap(_md_inline(" ".join(parts)), width, "", ""))
+        i = end
+    return out
+
+
 def _draw_tui(
     stdscr: curses.window,
     items: list[store.WaitingItem],
@@ -272,13 +544,14 @@ def _draw_tui(
     show_all: bool,
     pane_id: str | None,
     flash: str,
-) -> None:
+    scroll: int = 0,
+) -> int:
     stdscr.erase()
     height, width = stdscr.getmaxyx()
     if height < 6 or width < 24:
         stdscr.addnstr(0, 0, "Terminal too small", max(1, width - 1))
         stdscr.refresh()
-        return
+        return scroll
 
     scope = "All panes" if show_all else (f"Pane {pane_id}" if pane_id else "Current session")
     header = f" {store.TITLE} · {scope} ({len(items)} open) "
@@ -297,7 +570,7 @@ def _draw_tui(
         if flash:
             stdscr.addnstr(height - 1, 1, flash, width - 2, curses.A_DIM)
         stdscr.refresh()
-        return
+        return scroll
 
     selected = max(0, min(selected, len(items) - 1))
     list_rows = min(len(items), max(3, (height - 5) // 3))
@@ -308,6 +581,8 @@ def _draw_tui(
         marker = "▸ " if idx == selected else "  "
         pane_tag = f" ({item.pane_id})" if show_all and item.pane_id else ""
         badges: list[str] = []
+        if item.markdown or (item.detail is not None and _md_looks_like(item.detail)):
+            badges.append("md")
         if notes.get(item.id):
             badges.append("note")
         item_imgs = images.get(item.id)
@@ -330,58 +605,87 @@ def _draw_tui(
 
     current = items[selected]
     max_body_y = height - 3
+    md_rendered = current.markdown or (current.detail is not None and _md_looks_like(current.detail))
+    body_start = y
+
+    # The selected item's body as buffered lines of (indent, segments), so
+    # PgUp/PgDn can scroll a long detail instead of truncating it. Plain items
+    # wrap as before; a markdown item's detail comes from _md_lines.
+    body: list[tuple[int, list[tuple[str, int]]]] = []
 
     def put_wrapped(text: str, attr: int = curses.A_NORMAL, indent: int = 2) -> None:
-        nonlocal y
         wrap_width = max(10, width - indent - 2)
         for raw_line in text.splitlines() or [""]:
-            chunks = textwrap.wrap(raw_line, width=wrap_width) or [""]
+            # Long tokens stay whole (see _md_wrap): addstr wraps them at the
+            # edge, keeping a URL one logical line in the terminal.
+            chunks = textwrap.wrap(raw_line, width=wrap_width, break_long_words=False, break_on_hyphens=False) or [""]
             for chunk in chunks:
-                if y >= max_body_y:
-                    return
-                try:
-                    stdscr.addnstr(y, indent, chunk, width - indent - 1, attr)
-                except curses.error:
-                    pass
-                y += 1
+                body.append((indent, [(chunk, attr)]))
+
+    def put_detail() -> None:
+        if current.detail is None:
+            return
+        if md_rendered:
+            for segments in _md_lines(current.detail, max(10, width - 2 - 2)):
+                body.append((2, segments))
+        else:
+            put_wrapped(current.detail)
 
     created = store.created_line(current)
     if created is not None:
         put_wrapped(created, curses.A_DIM)
     put_wrapped(current.title, curses.A_BOLD)
     if current.detail is not None:
-        y += 1
-        put_wrapped(current.detail)
-    if current.unblocks is not None and y < max_body_y:
-        y += 1
+        body.append((2, []))
+        put_detail()
+    if current.unblocks is not None:
+        body.append((2, []))
         put_wrapped(f"unblocks: {current.unblocks}", curses.A_DIM)
     watch_line = store.watch_status_line(current)
-    if watch_line is not None and y < max_body_y:
-        y += 1
+    if watch_line is not None:
+        body.append((2, []))
         put_wrapped(watch_line, curses.A_DIM)
-    if current.route is not None and y < max_body_y:
-        y += 1
+    if current.route is not None:
+        body.append((2, []))
         put_wrapped(f"a pick with no note goes straight to {current.route.agent}", curses.A_DIM)
 
-    if y < max_body_y:
-        y += 1
-        if current.options is not None:
-            btn_line = "  ".join(f"[{i + 1}] {opt}" for i, opt in enumerate(current.options))
-            put_wrapped(btn_line, curses.color_pair(1) | curses.A_BOLD)
-        elif current.text_answer:
-            put_wrapped("[Enter / n] Type answer", curses.color_pair(1) | curses.A_BOLD)
-        else:
-            put_wrapped("[Enter] Done    [n] Add note    [r] Reply with note alone", curses.color_pair(1) | curses.A_BOLD)
+    body.append((2, []))
+    if current.options is not None:
+        btn_line = "  ".join(f"[{i + 1}] {opt}" for i, opt in enumerate(current.options))
+        put_wrapped(btn_line, curses.color_pair(1) | curses.A_BOLD)
+    elif current.text_answer:
+        put_wrapped("[Enter / n] Type answer", curses.color_pair(1) | curses.A_BOLD)
+    else:
+        put_wrapped("[Enter] Done    [n] Add note    [r] Reply with note alone", curses.color_pair(1) | curses.A_BOLD)
 
     saved_note = notes.get(current.id)
-    if saved_note and y < max_body_y:
-        y += 1
+    if saved_note:
+        body.append((2, []))
         put_wrapped(f"Note: {saved_note}", curses.A_DIM)
 
     saved_images = images.get(current.id)
-    if saved_images and y < max_body_y:
-        y += 1
+    if saved_images:
+        body.append((2, []))
         put_wrapped("Images: " + ", ".join(Path(p).name for p in saved_images), curses.A_DIM)
+
+    avail = max(0, max_body_y - body_start)
+    shown_scroll = min(scroll, max(0, len(body) - avail))
+    # Lines are written with addstr from a moved cursor, not sliced with
+    # addnstr: a segment longer than the line (kept whole upstream) then wraps
+    # at the screen edge the way terminal text does, so the terminal holds it
+    # as one logical line. The next logical line starts below wherever the
+    # wrap actually ended.
+    row = body_start
+    for indent, segments in body[shown_scroll:shown_scroll + avail]:
+        try:
+            stdscr.move(row, indent)
+            for seg_text, seg_attr in segments:
+                if seg_text:
+                    stdscr.addstr(seg_text, seg_attr)
+            end_row, end_col = stdscr.getyx()
+            row = end_row + (1 if end_col else 0)
+        except curses.error:
+            row += 1
 
     if current.options is not None:
         footer = " 1-9: pick · n: note · ^V: img · r: reply alone · d: dismiss · c: copy · a: all · q: close "
@@ -389,6 +693,8 @@ def _draw_tui(
         footer = " Enter/n: reply · ^V: paste img · d: dismiss · c: copy · a: all · q/Esc: close "
     else:
         footer = " Enter: done · n: note · ^V: img · r: reply alone · d: dismiss · c: copy · a: all · q: close "
+    if md_rendered:
+        footer = footer.replace("close", "PgUp/PgDn: scroll · close", 1)
 
     try:
         stdscr.addnstr(height - 2, 0, "─" * (width - 1), width - 1, curses.A_DIM)
@@ -397,6 +703,7 @@ def _draw_tui(
     except curses.error:
         pass
     stdscr.refresh()
+    return shown_scroll
 
 
 def _answer(
@@ -408,12 +715,16 @@ def _answer(
     note_alone: bool = False,
     images: tuple[str, ...] = (),
 ) -> tuple[store.WaitingItem, str, str]:
-    """`store.answer_item`, saying so while a routed answer waits on woy-relay, then dropping the keys typed meanwhile,
-    which would otherwise answer whichever item is selected next."""
-    if item.route is not None and choice is not None and note is None and not images:
+    """`store.answer_item`, saying so while an answer is on its way to an agent (a relay, or a wake of
+    the idle agent), then dropping the keys typed meanwhile, which would otherwise answer whichever
+    item is selected next."""
+    sending_to = item.route.agent if item.route is not None and choice is not None and note is None and not images else None
+    if sending_to is None and item.route is None and store.idle_wake_kind(item.pane_id) is not None:
+        sending_to = "your agent"
+    if sending_to is not None:
         height, width = stdscr.getmaxyx()
         with contextlib.suppress(curses.error):
-            stdscr.addnstr(height - 1, 0, f" Sending to {item.route.agent}…".ljust(width - 1), width - 1, curses.A_DIM)
+            stdscr.addnstr(height - 1, 0, f" Sending to {sending_to}…".ljust(width - 1), width - 1, curses.A_DIM)
             stdscr.refresh()
     try:
         return store.answer_item(item.id, choice=choice, note=note, note_alone=note_alone, images=images)
@@ -427,15 +738,29 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
     curses.use_default_colors()
     if curses.has_colors():
         curses.init_pair(1, 215 if curses.COLORS >= 256 else curses.COLOR_YELLOW, -1)
+        curses.init_pair(2, curses.COLOR_CYAN, -1)
     stdscr.timeout(500)
 
     pane_id, conv_id = store.current_herdr_pane()
     show_all = initial_all or (pane_id is None and conv_id is None)
     selected = 0
-    notes: dict[str, str] = {}
-    images: dict[str, list[str]] = {}
+    saved = store.load_drafts()
+    notes: dict[str, str] = {item_id: draft_note for item_id, (draft_note, _paths) in saved.items() if draft_note is not None}
+    images: dict[str, list[str]] = {item_id: list(paths) for item_id, (_note, paths) in saved.items() if paths}
     flash = ""
     had_items = False
+    scroll = 0
+    scroll_id: str | None = None
+
+    def draft_snapshot() -> dict[str, tuple[str | None, tuple[str, ...]]]:
+        # Unsent notes/images by item id: what closing the popup must not lose.
+        return {
+            item_id: (notes.get(item_id), tuple(images.get(item_id, ())))
+            for item_id in notes.keys() | images.keys()
+            if notes.get(item_id) or images.get(item_id)
+        }
+
+    saved_drafts = draft_snapshot()
 
     while True:
         items = store.list_items(
@@ -454,7 +779,17 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         if selected >= len(items):
             selected = max(0, len(items) - 1)
 
-        _draw_tui(
+        current_drafts = draft_snapshot()
+        if current_drafts != saved_drafts:
+            for draft_id in saved_drafts.keys() | current_drafts.keys():
+                if saved_drafts.get(draft_id) != current_drafts.get(draft_id):
+                    draft_note, draft_images = current_drafts.get(draft_id, (None, ()))
+                    store.save_draft(draft_id, draft_note, draft_images)
+            saved_drafts = current_drafts
+        if items and items[selected].id != scroll_id:
+            scroll = 0
+            scroll_id = items[selected].id
+        scroll = _draw_tui(
             stdscr,
             items,
             selected,
@@ -463,6 +798,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             show_all=show_all,
             pane_id=pane_id,
             flash=flash,
+            scroll=scroll,
         )
 
         key = stdscr.getch()
@@ -483,6 +819,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             show_all = not show_all
             selected = 0
             had_items = False
+            scroll = 0
             continue
         if not items:
             continue
@@ -491,6 +828,12 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             continue
         if key in (curses.KEY_DOWN, ord("j")):
             selected = (selected + 1) % len(items)
+            continue
+        if key == curses.KEY_PPAGE:
+            scroll = max(0, scroll - max(1, stdscr.getmaxyx()[0] - 8))
+            continue
+        if key == curses.KEY_NPAGE:
+            scroll += max(1, stdscr.getmaxyx()[0] - 8)
             continue
 
         current = items[selected]
@@ -659,7 +1002,8 @@ def main(argv: list[str] | None = None) -> int:
         for item in items:
             pane_tag = f" ({item.pane_id})" if item.pane_id else ""
             created = store.created_line(item)
-            print(f"{created + ' ' if created else ''}[{item.id}] {item.title}{pane_tag}")
+            md_tag = " (markdown)" if item.markdown else ""
+            print(f"{created + ' ' if created else ''}[{item.id}] {item.title}{md_tag}{pane_tag}")
             if item.detail:
                 print(f"    {item.detail}")
             if item.options:

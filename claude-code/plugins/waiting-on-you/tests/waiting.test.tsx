@@ -50,6 +50,7 @@ const engine = (
     messages = [],
     drops = () => false,
     relays = () => exited(0),
+    saves = () => exited(0),
   }: {
     stored?: Map<string, unknown>
     sessionId?: string
@@ -57,6 +58,8 @@ const engine = (
     drops?: (text: string) => boolean
     // `advance` moves the stubbed clock, as a run that waits out its timeout does.
     relays?: (advance: (ms: number) => void) => RelayOutcome
+    // Stands in for the python3 save of an over-long note, as relays does for woy-relay.
+    saves?: (advance: (ms: number) => void) => RelayOutcome
   } = {},
 ) => {
   const submitted: string[] = []
@@ -64,6 +67,7 @@ const engine = (
   const contexts: (readonly string[])[] = []
   const opened: string[] = []
   const closed: string[] = []
+  const openArgs: Array<{ placement?: string; focus?: boolean; closeOnEscape?: boolean }> = []
   on('store.get', (_, e) => ({ value: stored.get(e.key) }))
   on('store.set', (_, e) => {
     stored.set(e.key, e.value)
@@ -79,6 +83,7 @@ const engine = (
   on('tool.register', (_, e) => ({ value: { tool: `mcp__waiting-on-you__${e.name}` } }))
   on('ui.open', (_, e) => {
     opened.push(e.id)
+    openArgs.push(e)
 
     return { value: { isPlaced: true } }
   })
@@ -104,12 +109,13 @@ const engine = (
   on('process.run', (_, e) => {
     commands.push(e.argv)
 
-    return relays(ms => {
+    const run = e.argv[0] === 'python3' ? saves : relays
+    return run(ms => {
       now += ms
     })
   })
 
-  return { submitted, contexts, opened, closed, stored, commands }
+  return { submitted, contexts, opened, closed, openArgs, stored, commands }
 }
 
 // The stubbed clock's first reading, and that time as the pane writes it: local, to the minute.
@@ -215,6 +221,104 @@ test('a text answer has no done button and needs text', async ($, on) => {
   await pane.input({ key: 'note-text01', text: 'logs-eu' })
 
   expect(submitted).toEqual(['The user replied on the "Waiting on you" pane: Name the bucket [text01]\nlogs-eu'])
+  await pane.unmount()
+})
+
+test('a note at the cap stays inline and runs no save', async ($, on) => {
+  const { submitted, commands } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_cap001',
+    title: 'Name the bucket',
+    textAnswer: true,
+  })
+  const note = 'y'.repeat(4000)
+
+  const pane = await mountPane($)
+  await pane.input({ key: 'note-cap001', text: note })
+
+  expect(submitted).toEqual([`The user replied on the "Waiting on you" pane: Name the bucket [cap001]\n${note}`])
+  expect(commands).toEqual([])
+  await pane.unmount()
+})
+
+test('a note over the cap is saved to a file and the answer names it', async ($, on) => {
+  const savedPath = '/state/waiting-on-you/replies/reply-over01-10000000000-1.txt'
+  const { submitted, commands } = engine(on, {
+    saves: () => ({
+      value: { exitCode: 0, stdout: `${savedPath}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+    }),
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_over01',
+    title: 'Paste the log',
+    textAnswer: true,
+  })
+  await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_pick99',
+    title: 'Which region?',
+    options: ['fsn1', 'hel1'],
+  })
+  const reply = 'x'.repeat(4001)
+  const note = 'z'.repeat(5000)
+
+  const pane = await mountPane($)
+  await pane.input({ key: 'note-over01', text: reply })
+  await pane.input({ key: 'note-pick99', text: note, kind: 'change' })
+  await pane.press({ key: 'pick99-1' })
+
+  expect(submitted).toEqual([
+    `The user replied on the "Waiting on you" pane: Paste the log [over01]\nReply saved to ${savedPath} (4001 characters) because it is long; read that file for the full text.`,
+    `The user picked "hel1" on the "Waiting on you" pane: Which region? [pick99]\nNote: saved to ${savedPath} (5000 characters) because it is long; read that file for the full text.`,
+  ])
+  expect(commands.length).toBe(2)
+  expect(commands[0][0]).toBe('python3')
+  expect(commands[0][1]).toBe('-c')
+  expect(commands[0][3]).toMatch(/^reply-over01-10000000000-\d+\.txt$/)
+  const fromHex = (value: string) =>
+    new TextDecoder().decode(Uint8Array.from([...value.matchAll(/../g)].map(one => parseInt(one[0], 16))))
+  expect(fromHex(commands[0][4])).toBe(reply)
+  expect(fromHex(commands[1][4])).toBe(note)
+  await pane.unmount()
+})
+
+test('a note over the cap stays inline when the save cannot run', async ($, on) => {
+  const outcomes: ((advance: (ms: number) => void) => RelayOutcome)[] = [
+    () => exited(1, 'python3: cannot write the reply\n'),
+    () => ({ deny: 'python3: not found' }),
+  ]
+  const { submitted, commands } = engine(on, {
+    saves: advance => (outcomes.shift() ?? (() => ({ deny: 'no outcome left' })))(advance),
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_svfl01',
+    title: 'First log',
+    textAnswer: true,
+  })
+  await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_svdn01',
+    title: 'Second log',
+    textAnswer: true,
+  })
+  const first = 'a'.repeat(4001)
+  const second = 'b'.repeat(4002)
+
+  const pane = await mountPane($)
+  await pane.input({ key: 'note-svfl01', text: first })
+  await pane.input({ key: 'note-svdn01', text: second })
+
+  expect(submitted).toEqual([
+    `The user replied on the "Waiting on you" pane: First log [svfl01]\n${first}`,
+    `The user replied on the "Waiting on you" pane: Second log [svdn01]\n${second}`,
+  ])
+  expect(commands.length).toBe(2)
   await pane.unmount()
 })
 
@@ -324,6 +428,59 @@ test('resolve takes an item off without a prompt', async ($, on) => {
   expect(missing.isError).toBe(true)
   expect(missing.text).toBe('no item xyz789 on the pane')
   expect(submitted).toEqual([])
+})
+
+test('items open the pane full-screen and a note typed there is sent with done', async ($, on) => {
+  const { submitted, openArgs } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_full01',
+    title: 'On the phone',
+  })
+
+  expect(openArgs.map(open => [open.placement, open.focus, open.closeOnEscape])).toEqual([['full', true, true]])
+
+  const pane = await $.ui.mount({
+    plugin: 'waiting-on-you',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: 'waiting-on-you',
+    props: {
+      title: 'Waiting on you',
+      isFocused: true,
+      bodyColumns: 40,
+      placement: 'full',
+      scroll: { offset: 0, bodyRows: 20 },
+      view: {},
+    },
+  })
+  await pane.input({ key: 'note-full01', text: 'from the modal', kind: 'change' })
+  await pane.press({ key: 'full01' })
+
+  expect(submitted).toEqual([
+    'The user marked done on the "Waiting on you" pane: On the phone [full01]\nNote: from the modal',
+  ])
+  await pane.unmount()
+})
+
+test('a note typed before a restart is back in its field and clears on answer', async ($, on) => {
+  const stored = new Map<string, unknown>([
+    ['items:session-1', { savedAt: 9_999_000_000, items: [{ id: 'drft01', title: 'Half written' }] }],
+    ['drafts:session-1', { savedAt: 9_999_000_000, notes: { drft01: 'half written note' } }],
+  ])
+  const { submitted } = engine(on, { stored })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const pane = await mountPane($)
+  await pane.press({ key: 'drft01' })
+
+  expect(submitted).toEqual([
+    'The user marked done on the "Waiting on you" pane: Half written [drft01]\nNote: half written note',
+  ])
+  const drafts = stored.get('drafts:session-1') as { notes: Record<string, string> }
+  expect(drafts.notes).toEqual({})
+  await pane.unmount()
 })
 
 test('a subagent is not offered the tools', async ($, on) => {

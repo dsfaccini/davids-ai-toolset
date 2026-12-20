@@ -19,6 +19,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 SAVED_FOR_SECONDS = 30 * 24 * 60 * 60
+# A note longer than this goes to a file in replies_dir() instead of the agent's context; the
+# reply the agent reads names the file, and the agent reads it there when it needs the text.
+NOTE_OVERFLOW_CHARS = 4000
 TITLE = "Waiting on you"
 HERDR_SOURCE = "waiting-on-you"
 HERDR_TOKEN = "waiting_on_you"
@@ -59,6 +62,7 @@ class WaitingItem:
     unblocks: str | None = None
     options: tuple[str, ...] | None = None
     text_answer: bool = False
+    markdown: bool = False
     created_at: float = 0.0
     pane_id: str | None = None
     conversation_id: str | None = None
@@ -84,6 +88,8 @@ class WaitingItem:
             data["options"] = list(self.options)
         if self.text_answer:
             data["textAnswer"] = True
+        if self.markdown:
+            data["markdown"] = True
         if self.pane_id is not None:
             data["paneId"] = self.pane_id
         if self.conversation_id is not None:
@@ -123,6 +129,7 @@ class WaitingItem:
             unblocks=clean_text(raw.get("unblocks")),
             options=options,
             text_answer=(options is None and raw.get("textAnswer") is True),
+            markdown=(raw.get("markdown") is True),
             created_at=created_at,
             pane_id=clean_text(raw.get("paneId")),
             conversation_id=clean_text(raw.get("conversationId")),
@@ -237,6 +244,7 @@ class StoreState:
     pending_answers: list[PendingAnswer]
     pane_sessions: dict[str, dict[str, str]]
     pending_notices: list[PendingNotice]
+    drafts: dict[str, tuple[str | None, tuple[str, ...]]]
 
 
 def clean_text(value: object) -> str | None:
@@ -307,8 +315,12 @@ def images_dir() -> Path:
     return state_file_path().parent / "images"
 
 
+def replies_dir() -> Path:
+    return state_file_path().parent / "replies"
+
+
 def _empty_state() -> StoreState:
-    return StoreState(items=[], pending_answers=[], pane_sessions={}, pending_notices=[])
+    return StoreState(items=[], pending_answers=[], pane_sessions={}, pending_notices=[], drafts={})
 
 
 def _load_unlocked(path: Path, now: float) -> StoreState:
@@ -360,7 +372,27 @@ def _load_unlocked(path: Path, now: float) -> StoreState:
             if entry_map:
                 pane_sessions[pane_key] = entry_map
 
-    return StoreState(items=items, pending_answers=pending, pane_sessions=pane_sessions, pending_notices=notices)
+    # Drafts (a typed-but-unsent note and its images) belong to open items
+    # only; one whose item has left, or expired with it, drops here.
+    drafts: dict[str, tuple[str | None, tuple[str, ...]]] = {}
+    raw_drafts = raw.get("drafts")
+    if isinstance(raw_drafts, dict):
+        item_ids = {item.id for item in items}
+        for draft_id, draft_value in raw_drafts.items():
+            if not isinstance(draft_id, str) or draft_id not in item_ids or not isinstance(draft_value, dict):
+                continue
+            draft_note = clean_text(draft_value.get("note"))
+            draft_images = clean_texts(draft_value.get("images")) or ()
+            if draft_note is not None or draft_images:
+                drafts[draft_id] = (draft_note, draft_images)
+
+    return StoreState(
+        items=items,
+        pending_answers=pending,
+        pane_sessions=pane_sessions,
+        pending_notices=notices,
+        drafts=drafts,
+    )
 
 
 def _save_unlocked(path: Path, state: StoreState) -> None:
@@ -371,6 +403,13 @@ def _save_unlocked(path: Path, state: StoreState) -> None:
         "pendingAnswers": [ans.to_dict() for ans in state.pending_answers],
         "pendingNotices": [notice.to_dict() for notice in state.pending_notices],
         "paneSessions": state.pane_sessions,
+        "drafts": {
+            draft_id: {
+                **({"note": draft_note} if draft_note is not None else {}),
+                **({"images": list(draft_images)} if draft_images else {}),
+            }
+            for draft_id, (draft_note, draft_images) in state.drafts.items()
+        },
     }
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -463,6 +502,7 @@ def add_item(
     unblocks: str | None = None,
     options: tuple[str, ...] | None = None,
     text_answer: bool = False,
+    markdown: bool = False,
     pane_id: str | None = None,
     conversation_id: str | None = None,
     cwd: str | None = None,
@@ -502,6 +542,7 @@ def add_item(
             unblocks=clean_text(unblocks),
             options=options,
             text_answer=(options is None and text_answer),
+            markdown=markdown,
             created_at=now,
             pane_id=resolved_pane,
             conversation_id=resolved_conv,
@@ -538,6 +579,7 @@ def resolve_item(item_id: str, *, conversation_id: str | None = None) -> Waiting
                 remaining.append(item)
         if removed is not None:
             state.items = remaining
+            state.drafts.pop(removed.id, None)
             _save_unlocked(path, state)
             if removed.pane_id is not None:
                 open_count = count_for_pane(state.items, removed.pane_id)
@@ -565,6 +607,7 @@ def resolve_conversation_items(conversation_id: str) -> int:
                 kept_items.append(item)
         kept_answers = [ans for ans in state.pending_answers if ans.conversation_id != cleaned_conv]
         kept_notices = [notice for notice in state.pending_notices if notice.conversation_id != cleaned_conv]
+        removed_ids = [item.id for item in state.items if item.conversation_id == cleaned_conv]
         changed = (
             removed_count > 0
             or len(kept_answers) != len(state.pending_answers)
@@ -572,6 +615,8 @@ def resolve_conversation_items(conversation_id: str) -> int:
         )
         if changed:
             state.items = kept_items
+            for draft_id in removed_ids:
+                state.drafts.pop(draft_id, None)
             state.pending_answers = kept_answers
             state.pending_notices = kept_notices
             _save_unlocked(path, state)
@@ -602,6 +647,40 @@ def list_items(
         return matched
 
 
+def load_drafts() -> dict[str, tuple[str | None, tuple[str, ...]]]:
+    """Unsent notes and attached images by item id, as the popup left them."""
+    with _locked_state() as (_path, state):
+        return dict(state.drafts)
+
+
+def save_draft(item_id: str, note: str | None, images: tuple[str, ...] = ()) -> None:
+    """Replace an item's unsent draft; an empty one clears it."""
+    cleaned_id = clean_text(item_id)
+    if cleaned_id is None:
+        return
+    cleaned_note = clean_text(note)
+    cleaned_images = tuple(path for path in (clean_text(image) for image in images) if path is not None)
+    with _locked_state() as (path, state):
+        if cleaned_note is None and not cleaned_images:
+            state.drafts.pop(cleaned_id, None)
+        else:
+            state.drafts[cleaned_id] = (cleaned_note, cleaned_images)
+        _save_unlocked(path, state)
+
+
+def _save_long_note(note: str) -> str | None:
+    """Write an over-long note to replies_dir() and return its path; None when the write fails,
+    so the note stays inline in the answer instead of being lost."""
+    try:
+        directory = replies_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"reply-{int(time.time())}-{secrets.token_hex(3)}.txt"
+        path.write_text(note + "\n", encoding="utf-8")
+    except OSError:
+        return None
+    return str(path)
+
+
 def format_answer_message(
     item: WaitingItem,
     *,
@@ -613,22 +692,32 @@ def format_answer_message(
     cleaned_choice = clean_text(choice)
     cleaned_note = clean_text(note)
     cleaned_images = tuple(p for p in (clean_text(i) for i in images) if p is not None)
+    # An over-long note is saved to a file; the answer names the file instead of carrying the text.
+    # Images need no such move: they already reach the agent as paths, never as inline bytes here.
+    saved_note: str | None = None
+    if cleaned_note is not None and len(cleaned_note) > NOTE_OVERFLOW_CHARS:
+        saved_path = _save_long_note(cleaned_note)
+        if saved_path is not None:
+            saved_note = (
+                f"saved to {saved_path} ({len(cleaned_note)} characters) because it is long; "
+                "read that file for the full text"
+            )
     head = f'on the "{TITLE}" pane: {item.title} [{item.id}]'
     lines: list[str] = []
     if cleaned_choice is not None:
         lines.append(f'The user picked "{cleaned_choice}" {head}')
         if cleaned_note is not None:
-            lines.append(f"Note: {cleaned_note}")
+            lines.append(f"Note: {saved_note}." if saved_note is not None else f"Note: {cleaned_note}")
     elif note_alone or item.text_answer:
         if cleaned_note is None and not cleaned_images:
             raise ValueError("a non-empty reply is required")
         lines.append(f"The user replied {head}")
         if cleaned_note is not None:
-            lines.append(cleaned_note)
+            lines.append(f"Reply {saved_note}." if saved_note is not None else cleaned_note)
     else:
         lines.append(f"The user marked done {head}")
         if cleaned_note is not None:
-            lines.append(f"Note: {cleaned_note}")
+            lines.append(f"Note: {saved_note}." if saved_note is not None else f"Note: {cleaned_note}")
     for image_path in cleaned_images:
         lines.append(f"Image: {image_path}")
     return "\n".join(lines)
@@ -678,6 +767,88 @@ def _herdr_pane_conversation_id(pane_id: str) -> str | None:
 
 
 RELAY_TIMEOUT_SECONDS = 60
+
+
+_WAKE_RECEIVER_KINDS = frozenset({"claude", "codex", "opencode"})
+
+
+def idle_wake_kind(pane_id: str | None) -> str | None:
+    """The kind of the pane's agent when it is idle and can be handed a prompt, else None.
+
+    Pax is absent on purpose: its plugin already wakes it natively (`host.send_input` when idle), and a
+    typed prompt would lose its native image delivery. `done` agents are finished sessions, not idle ones.
+    """
+    if pane_id is None:
+        return None
+    agent = _herdr_pane_agent(pane_id)
+    if agent is None or clean_text(agent.get("agent_status")) != "idle":
+        return None
+    kind = clean_text(agent.get("agent"))
+    return kind if kind in _WAKE_RECEIVER_KINDS or kind in ("agy", "muse") else None
+
+
+def _run_wake(argv: list[str]) -> tuple[int | None, str]:
+    """Run herdr-send in its own process group; (exit code, stderr), code None when it never finished.
+
+    Mirrors _relay: a timeout or interruption stops herdr-send and everything it started.
+    """
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return None, f"herdr-send did not start: {exc}"
+    try:
+        _, err = proc.communicate(timeout=RELAY_TIMEOUT_SECONDS)
+    except BaseException as exc:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                proc.poll()
+                os.killpg(proc.pid, 0)
+                time.sleep(0.05)
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return None, f"herdr-send timed out after {RELAY_TIMEOUT_SECONDS} s, delivery unconfirmed"
+        raise
+    return proc.returncode, err.decode(errors="replace")
+
+
+def _wake_idle_agent(item: WaitingItem, message: str, kind: str) -> str | None:
+    """Hand an answer to its idle agent via herdr-send. None once the agent has it (its turn started, or
+    its harness queued the prompt); otherwise why the answer queued instead.
+
+    Antigravity has no receiver, so its sends type (`--type`), which herdr-send only does after its
+    dialog, focus, and empty-box checks pass. Muse types the same guarded way on its own. A receiver
+    kind that answers exit 4 (no session id) retries typed. A send that times out may still have landed;
+    the queued copy then names it unconfirmed, as a failed relay does.
+    """
+    sender = shutil.which("herdr-send")
+    if sender is None:
+        return "herdr-send is not on PATH"
+    assert item.pane_id is not None
+    attempts: list[list[str]] = [["--type"]] if kind == "agy" else [[]]
+    if kind in _WAKE_RECEIVER_KINDS:
+        attempts.append(["--type"])
+    why = "herdr-send was not run"
+    for extra in attempts:
+        code, err = _run_wake([sender, item.pane_id, message, *extra])
+        if code == 0 or (code == 3 and "queued the message" in err):
+            return None
+        if code is None:
+            why = err
+        else:
+            lines = [line.strip() for line in err.splitlines() if line.strip()]
+            why = f"herdr-send exited {code}, delivery unconfirmed: {lines[-1] if lines else 'no output'}"
+        if code != 4:
+            break
+    return why
 
 
 def _relay(item: WaitingItem, route: Route, choice: str) -> str | None:
@@ -750,14 +921,17 @@ def answer_item(
     note_alone: bool = False,
     images: tuple[str, ...] = (),
 ) -> tuple[WaitingItem, str, str]:
-    """Answer an item and deliver it immediately if idle, or queue for Stop/PreInvocation hook.
+    """Answer an item: hand it to the agent now when it is idle, else queue it for the harness hook.
 
-    A pressed option with no note or image on an item with a route goes through woy-relay instead; the item's own
-    agent then reads a notice on its next turn. Any other answer to a routed item, or a relay that fails, is
-    delivered as usual with a line saying why it was not relayed.
+    An idle agent that can be handed a prompt gets the answer through herdr-send (`sent`): Antigravity
+    and its kin fire no hook while idle, so a queued answer would sleep until the user's next prompt. A
+    busy agent keeps the queue, which its Stop/PreInvocation hook drains into the running turn. A pressed
+    option with no note or image on an item with a route goes through woy-relay instead; the item's own
+    agent then reads a notice on its next turn. Any other answer to a routed item, or a relay or wake that
+    fails, is delivered as usual with a line saying why.
 
-    Returns (item, formatted_message, delivery_mode) where delivery_mode is
-    'queued' (delivered by a harness hook or plugin watcher) or 'relayed to <agent>'.
+    Returns (item, formatted_message, delivery_mode) where delivery_mode is 'sent' (handed to the idle
+    agent), 'queued' (delivered by a harness hook or plugin watcher), or 'relayed to <agent>'.
     """
     cleaned_id = clean_text(item_id)
     if cleaned_id is None:
@@ -787,19 +961,22 @@ def answer_item(
             images=cleaned_images,
         )
         state.items = remaining
+        state.drafts.pop(target.id, None)
         if target.route is not None:
             if cleaned_choice is None:
                 why = "the user answered without picking an option"
             elif clean_text(note) is not None or cleaned_images:
                 why = "the user added a note or an image"
-        if target.route is None or why is not None:
-            if target.route is not None:
-                message = f"{message}\nRouted to {target.route.agent}, not relayed: {why}."
+        if target.route is not None and why is not None:
+            message = f"{message}\nRouted to {target.route.agent}, not relayed: {why}."
             state.pending_answers.append(_pending_answer(target, message, now, cleaned_images))
+        # A routed relay and an idle wake both decide after this block; either appends the pending
+        # answer itself when it does not deliver, so an unrouted answer waits for the wake outcome.
         _save_unlocked(path, state)
         if target.pane_id is not None:
             open_count = count_for_pane(state.items, target.pane_id)
 
+    wake_kind = idle_wake_kind(target.pane_id) if target.route is None else None
     if target.route is not None and cleaned_choice is not None and why is None:
         # The item is already off the list: whatever stops the relay, the answer goes to the item's agent.
         interrupted: BaseException | None = None
@@ -828,8 +1005,31 @@ def answer_item(
             return target, message, f"relayed to {target.route.agent}"
         if interrupted is not None:
             raise interrupted
+    elif wake_kind is not None:
+        # Idle agent: hand it the answer now, or queue it with why it could not be handed over.
+        interrupted = None
+        try:
+            sync_herdr_pane(target.pane_id, open_count)
+            wake_why = _wake_idle_agent(target, message, wake_kind)
+        except Exception as exc:
+            wake_why = f"the wake failed ({type(exc).__name__}), delivery unconfirmed"
+        except BaseException as exc:
+            interrupted = exc
+            wake_why = f"the wake was interrupted ({type(exc).__name__}), delivery unconfirmed"
+        if wake_why is None:
+            return target, message, "sent"
+        message = f"{message}\nNot sent straight to the idle agent: {wake_why}."
+        with _locked_state() as (path, state):
+            state.pending_answers.append(_pending_answer(target, message, time.time(), cleaned_images))
+            _save_unlocked(path, state)
+        if interrupted is not None:
+            raise interrupted
     else:
         sync_herdr_pane(target.pane_id, open_count)
+        if target.route is None:
+            with _locked_state() as (path, state):
+                state.pending_answers.append(_pending_answer(target, message, time.time(), cleaned_images))
+                _save_unlocked(path, state)
 
     return target, message, "queued"
 
@@ -893,6 +1093,7 @@ def dismiss_item(item_id: str) -> WaitingItem | None:
         if removed is None:
             return None
         state.items = [item for item in state.items if item is not removed]
+        state.drafts.pop(removed.id, None)
         _queue_notice(state, removed, f"The user dismissed without answering on the {_item_head(removed)}", now)
         _save_unlocked(path, state)
         if removed.pane_id is not None:
@@ -938,6 +1139,7 @@ def finish_watch(item_id: str, owner_id: str, exit_code: int | None) -> WaitingI
         elif codes is None or exit_code in codes:
             ended = replace(item, watch_state=WATCH_EXITED, watch_exit_code=exit_code)
             del state.items[index]
+            state.drafts.pop(item.id, None)
             removed = True
             text = f"Watch exited with code {exit_code}; the item left the {_item_head(item)}"
         else:

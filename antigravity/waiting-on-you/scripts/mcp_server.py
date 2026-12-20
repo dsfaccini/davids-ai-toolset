@@ -52,6 +52,7 @@ def tools_for(codex: bool) -> list[dict[str, object]]:
                 f'Put an action or question on the "{store.TITLE}" list and keep working. '
                 "Use it when you can make progress while the user acts or answers. "
                 "Options become buttons. Without options or textAnswer, the item has a done action. "
+                "With markdown, detail renders as Markdown in the pane; without it, detail shows as written. "
                 "The user can add a note to any answer. Never ask for a secret because replies enter the transcript. "
                 "Call resolve if the item is done or stops mattering. "
                 "With route, a pressed option with no note goes straight to the agent the route names. "
@@ -66,7 +67,7 @@ def tools_for(codex: bool) -> list[dict[str, object]]:
                     },
                     "detail": {
                         "type": "string",
-                        "description": "What the user needs to do it: the exact command, link or path. Markdown.",
+                        "description": "What the user needs to do it: the exact command, link or path. Shown as written unless markdown is set.",
                     },
                     "unblocks": {
                         "type": "string",
@@ -80,6 +81,13 @@ def tools_for(codex: bool) -> list[dict[str, object]]:
                     "textAnswer": {
                         "type": "boolean",
                         "description": "The answer is a typed value: no done button. Ignored when options are given.",
+                    },
+                    "markdown": {
+                        "type": "boolean",
+                        "description": (
+                            "Render detail as Markdown in the pane: headings, lists, code, tables, links. "
+                            "Leave it out and detail shows exactly as written."
+                        ),
                     },
                     **watch_properties,
                     "route": {
@@ -187,6 +195,7 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
             unblocks=store.clean_text(arguments.get("unblocks")),
             options=options,
             text_answer=text_answer,
+            markdown=arguments.get("markdown") is True,
             conversation_id=thread,
             pane_id=store.clean_text(arguments.get("_woy_pane")) if codex else None,
             cwd=store.clean_text(arguments.get("_woy_cwd")) if codex else None,

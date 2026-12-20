@@ -2,9 +2,11 @@
 
 A Claude Code mod that lets the agent ask you for things without stopping.
 
-The agent calls `add` for anything it needs from you that does not block it right now: run a command, merge a PR, plug in a device, pick an option, type a value. The item goes on a **Waiting on you** pane beside the chat, a line above the prompt counts what is waiting, and the agent keeps working.
+The agent calls `add` for anything it needs from you that does not block it right now: run a command, merge a PR, plug in a device, pick an option, type a value. The item goes on a **Waiting on you** pane: press **show** and it opens full-screen over the chat, a line above the prompt counts what is waiting, and the agent keeps working.
 
 Answer an item on the pane: press **done** or one of its option buttons, or type in its note field. A button sends the note along; Enter in the field sends the note alone. The mod sends your answer to the agent as a prompt, which runs once the agent's current turn ends.
+
+A note or reply longer than 4000 characters is not carried in the answer prompt: the mod saves it to a file in the `replies/` folder beside the state file (`~/.local/state/waiting-on-you/` by default, the folder the other harnesses' panes share) by running `python3` by argv, and the answer names that file. If that save cannot run, the note is sent inline as usual.
 
 To drop an item without answering, press its **✕** and confirm. That starts no turn: the agent reads that you dismissed it beside its next prompt.
 
@@ -37,8 +39,9 @@ The plugin adds a short rule to the system prompt of every session offered `add`
 
 ## Where it shows
 
-- The pane docks beside the chat in the terminal's fullscreen layout. It opens by itself from 144 columns wide; below that, press **show** on the line above the prompt.
-- Clicks register in the fullscreen layout. From the keyboard, ctrl+x then tab moves into the pane; Tab and Shift+Tab move between buttons and fields, Up and Down scroll, and Enter presses.
+- The pane asks for the full seat (`placement: "full"`): on a surface with that seat, pressing **show** covers the chat full-screen, which is the comfortable shape on a phone; Escape closes it, and answering the last item closes it too. A surface without the full seat docks it beside the chat as before, self-opening from 144 columns wide; below that, press **show** on the line above the prompt.
+- Taps and clicks register in the fullscreen layout. From the keyboard, ctrl+x then tab moves into the pane; Tab and Shift+Tab move between buttons and fields, Up and Down scroll, and Enter presses. In the full seat the pane takes the keys while shown; text it has no use for goes back to the prompt.
+- A note you have typed but not sent survives closing the pane and restarting Claude Code: it is still in the field when the item next shows.
 - While a question or a permission prompt is open, buttons still work, and a click on a note field lets you type in it. Esc gives the keys back to the dialog. Pasted text always goes to the dialog.
 - A Markdown table in an item's detail that is wider than the pane shows as one bullet per row, since the terminal can't scroll a pane sideways.
 - Each item opens with the local date and time it was added, to the minute. An item rebuilt from the transcript, as in a session continued under a new id, has no time to show.

@@ -55,6 +55,12 @@ class CodexWaitingOnYouTest(unittest.TestCase):
         self.assertIn('picked "Yes"', output["reason"])
         self.assertEqual(codex_hook.handle_hook(stop), {})
 
+    def test_markdown_add_argument_stores_the_flag(self) -> None:
+        self.call_tool("first", "add", title="Doc", detail="# Hi", markdown=True)
+        self.call_tool("first", "add", title="Plain", detail="run make")
+        by_title = {item.title: item.markdown for item in store.list_items(all_panes=True)}
+        self.assertEqual(by_title, {"Doc": True, "Plain": False})
+
     def test_replies_and_notices_reach_the_next_prompt(self) -> None:
         with patch.object(store, "live_pane_conversation", return_value="first"):
             self.call_tool("first", "add", title="Choose a label", textAnswer=True)

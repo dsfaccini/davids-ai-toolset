@@ -9,10 +9,11 @@ Because `agy` CLI has no native TUI side-pane mod API, this plugin combines:
 - **Lifecycle hooks** (`hooks.json`) delivering queued answers on `Stop` / `PreInvocation` when the agent is mid-turn, and notices (how a watch ended, a dismissal) as system messages on `PreInvocation` only, so a notice never starts a turn.
 - **Watched tasks**: `add` takes the id of a background `run_command` task as `watch`, and the item clears itself when that task ends (see [Watches](#watches)).
 - **Routed items**: `add` takes `route`, and a pressed option with no note goes to another agent through `woy-relay` (see [Routes](#routes)).
+- **Markdown items**: `add` takes `markdown: true` to render `detail` as Markdown in the pane (headings, lists, code, tables, links); without it, detail shows exactly as written. Set it only when the detail carries that formatting. A detail that already reads as Markdown (a heading, **bold**, a table, a link) renders either way, so a session started before the flag existed still shows its Markdown properly.
 - **`/statusline` script** (`scripts/statusline.py`) showing `<N> waiting on you · <title> · prefix+y` beneath the built-in status bar.
 - **Herdr pane TUI & CLI** (`scripts/popup.py`) to inspect and answer open items across the originating pane or all panes, syncing the `waiting_on_you` pane token to herdr so panes/tabs/workspaces show the peach indicator dot.
 
-An answer arrives at the agent’s next `PreInvocation` or `Stop` hook. An idle agent reads it when its next turn starts. Your draft stays in the composer until you submit it.
+An answer to a busy agent arrives at its next `PreInvocation` or `Stop` hook. An idle agent is handed the answer straight away through `herdr-send` — typed, after its dialog/focus/empty-box checks, since Antigravity has no receiver — so it starts a turn with your answer instead of sleeping until your next prompt. A send that refuses or cannot be confirmed queues the answer as before, with the reason attached.
 
 ## Install
 
@@ -66,11 +67,14 @@ An answer can go straight to another agent. `add` takes `route` on an item with 
 - A note, an image, no option, a `woy-relay` that exits non-zero or runs past a minute, an interrupted relay, or no `woy-relay` on PATH: the answer is delivered as without a route, with a line saying why it was not relayed. A non-zero exit or a timeout can come after the other agent got the answer, so that line says delivery is unconfirmed.
 - `woy-relay` is a command you put on PATH. Its one argument is the hex-encoded UTF-8 JSON `{"agent", "ref", "choice", "title", "followup", "pane"}`, with `pane` the herdr pane of the session that added the item. It exits 0 only once the other agent has the answer. A press waits for it, up to a minute, and a timeout stops it with everything it started. The TUI drops the keys typed while it waits.
 
+A note or reply longer than 4000 characters is not carried in the answer text: it is saved to a file in the `replies/` folder beside the state file (attached images already live in `images/` the same way, as paths), and the answer names that file. The agent reads the file when it needs the full text. Short notes stay inline.
+
 ## TUI keys
 
 The selected item opens with the local date and time it was added, to the minute; `list` puts that time before each id.
 
 - `↑`/`↓` or `j`/`k`: select item
+- `PgUp`/`PgDn`: scroll the selected item's detail when it runs past the pane
 - `Enter`: mark done (or pick first option / prompt for text answer)
 - `1`-`9`: pick numbered option
 - `n`: add/edit optional note (or submit text answer); while typing, `Ctrl+V` attaches a clipboard image and `Option+Backspace` (Esc then DEL) deletes a word. Pasted or dictated text stays in the note with its line breaks as spaces: the TUI turns on bracketed paste, and reads a line break followed at once by more input as text, not Enter. A paste in the item list is ignored.
@@ -78,6 +82,7 @@ The selected item opens with the local date and time it was added, to the minute
 - `r`: reply with note/image alone
 - `d`: dismiss without answering, after a `y`/`n` confirmation; the agent learns of it from a system message on its next turn
 - `c`: copy detail to clipboard
+- A note or image you attach but do not send stays on the item when the popup closes; reopening shows it again (`n` edits it). It clears when the item is answered, dismissed, or resolved.
 - `a`: toggle focused pane vs all panes
 - `q` / `Esc`: close popup (also closes itself once no items remain in the current view). Only an Esc pressed on its own closes the popup or cancels the note being typed; an escape sequence such as `Option+Backspace` does neither.
 

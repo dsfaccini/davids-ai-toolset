@@ -22,5 +22,5 @@ test fails if the copies drift from the shared originals; refresh them with
 ## Answer
 
 Use the same herdr `prefix+y` binding as the other harnesses. While Muse is working, it
-picks up queued answers at `Stop` or on your next prompt. Background task watches are not
-wired in the Muse port yet.
+picks up queued answers at `Stop` or on your next prompt; an idle Muse is handed the answer straight away through `herdr-send` instead of waiting for either. An item added with `markdown` renders its detail as Markdown in the pane. Background task watches are not
+wired in the Muse port yet. A reply longer than 4000 characters arrives naming a saved file instead of carrying the text; read that file for the full text.

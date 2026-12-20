@@ -51,8 +51,15 @@ class _FakeWindow:
     def getmaxyx(self) -> tuple[int, int]:
         return (24, 80)
 
-    def move(self, _y: int, _x: int) -> None:
-        pass
+    def move(self, y: int, x: int) -> None:
+        self._y, self._x = y, x
+
+    def addstr(self, text: str, _attr: int = 0) -> None:
+        self.texts.append(text)
+        self._x += len(text)
+
+    def getyx(self) -> tuple[int, int]:
+        return (getattr(self, "_y", 0), getattr(self, "_x", 0))
 
     def clrtoeol(self) -> None:
         pass
@@ -131,6 +138,194 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertEqual(store.list_items(conversation_id="conv-1"), [])
         self.assertIsNone(store.resolve_item(item.id))
 
+    def test_markdown_flag_round_trips_and_defaults_off(self) -> None:
+        plain = store.add_item(title="Plain", detail="run make now", conversation_id="conv-1")
+        rich = store.add_item(title="Rich", detail="# Plan\n\n- one", conversation_id="conv-1", markdown=True)
+        self.assertFalse(plain.markdown)
+        self.assertTrue(rich.markdown)
+        listed = {item.title: item.markdown for item in store.list_items(conversation_id="conv-1")}
+        self.assertEqual(listed, {"Plain": False, "Rich": True})
+        raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+        by_title = {entry["title"]: entry for entry in raw["items"]}
+        self.assertNotIn("markdown", by_title["Plain"])
+        self.assertIs(by_title["Rich"]["markdown"], True)
+        legacy = store.WaitingItem.from_dict({"id": "abc123", "title": "Old"})
+        self.assertIsNotNone(legacy)
+        assert legacy is not None
+        self.assertFalse(legacy.markdown)
+
+    def test_mcp_add_markdown_flag(self) -> None:
+        self.assertNotIn("isError", mcp_server.handle_tool_call("add", {"title": "Doc", "detail": "# Hi", "markdown": True}))
+        self.assertNotIn("isError", mcp_server.handle_tool_call("add", {"title": "Plain", "detail": "run make"}))
+        by_title = {item.title: item.markdown for item in store.list_items(all_panes=True)}
+        self.assertEqual(by_title, {"Doc": True, "Plain": False})
+
+    def test_markdown_renderer_strips_markers_and_keeps_text(self) -> None:
+        doc = (
+            "# Title\n\nSome **bold** and `code` and [docs](https://example.com) here.\n\n"
+            "- one\n- two\n\n| Name | Value |\n| --- | --- |\n| a | b |\n\n"
+            "```\nraw *stars*\n```\n"
+        )
+        with mock.patch.object(curses, "color_pair", return_value=0):
+            lines = popup._md_lines(doc, 40)
+        text = "\n".join("".join(seg_text for seg_text, _attr in line) for line in lines)
+        self.assertIn("Title", text)
+        self.assertNotIn("# Title", text)
+        self.assertIn("Some bold and code and docs (https://example.com) here.", " ".join(text.split()))
+        self.assertIn("• one", text)
+        self.assertIn("• two", text)
+        self.assertIn("Name", text)
+        self.assertIn("raw *stars*", text)
+        self.assertNotIn("**", text)
+        self.assertNotIn("```", text)
+
+    def test_tui_renders_markdown_detail_and_scrolls_it(self) -> None:
+        detail = "# Heading\n\n" + "\n\n".join(f"Paragraph {i} **b{i}**" for i in range(30))
+        store.add_item(title="Doc", detail=detail, conversation_id="conv-1", markdown=True)
+        win = self._run_fake_tui([curses.KEY_NPAGE, curses.KEY_NPAGE, curses.KEY_NPAGE, curses.KEY_NPAGE, ord("q")])
+        joined = "\n".join(win.texts)
+        self.assertIn("Heading", joined)
+        self.assertNotIn("# Heading", joined)
+        self.assertIn("Paragraph 29", " ".join(joined.split()))
+        self.assertIn("[md]", joined)
+
+    def test_draft_notes_persist_across_popup_sessions(self) -> None:
+        item = store.add_item(title="Draft me", conversation_id="conv-draft")
+        self._run_fake_tui([ord("n"), ord("q")], wch_events=[*"draft text", "\r"])
+        self.assertEqual(store.load_drafts(), {item.id: ("draft text", ())})
+
+        win = self._run_fake_tui([ord("\n")])
+        self.assertIn("draft text", "\n".join(win.texts))
+        pending = store.drain_pending_answers(conversation_id="conv-draft")
+        self.assertEqual(len(pending), 1)
+        self.assertIn("Note: draft text", pending[0].text)
+        self.assertEqual(store.load_drafts(), {})
+
+    def test_draft_clears_when_the_item_leaves(self) -> None:
+        item = store.add_item(title="Once", conversation_id="conv-draft2")
+        store.save_draft(item.id, "keep", ("/tmp/a.png",))
+        self.assertEqual(store.load_drafts(), {item.id: ("keep", ("/tmp/a.png",))})
+        store.resolve_item(item.id)
+        self.assertEqual(store.load_drafts(), {})
+
+        other = store.add_item(title="Twice", conversation_id="conv-draft2")
+        store.save_draft(other.id, "bye")
+        store.dismiss_item(other.id)
+        self.assertEqual(store.load_drafts(), {})
+
+    def test_markdown_detection_signals(self) -> None:
+        self.assertTrue(popup._md_looks_like("Run **make test** first"))
+        self.assertTrue(popup._md_looks_like("# Plan\n\n- one"))
+        self.assertTrue(popup._md_looks_like("see [docs](https://example.com)"))
+        self.assertTrue(popup._md_looks_like("| a | b |\n| --- | --- |\n| 1 | 2 |"))
+        self.assertFalse(popup._md_looks_like("run `make` *.log"))
+        self.assertFalse(popup._md_looks_like("run **/*.log"))
+        self.assertFalse(popup._md_looks_like("plain text, no marks"))
+
+    def test_long_token_stays_whole_for_the_terminal_to_wrap(self) -> None:
+        url = "https://example.com/" + "a" * 60
+        with mock.patch.object(curses, "color_pair", return_value=0):
+            lines = popup._md_lines(url, 30)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual("".join(seg_text for seg_text, _attr in lines[0]), url)
+
+    def test_tui_writes_a_long_url_as_one_segment(self) -> None:
+        url = "https://dash.cloudflare.com/" + "a" * 90 + "?name=token"
+        store.add_item(title="Link", detail=f"Create it: {url}", conversation_id="conv-link", markdown=True)
+        win = self._run_fake_tui([ord("q")])
+        self.assertIn(url, win.texts)
+
+    def test_plain_markdown_looking_detail_renders_without_the_flag(self) -> None:
+        store.add_item(title="Auto", detail="Run **make test** first, then `gh pr merge 42`", conversation_id="conv-auto")
+        win = self._run_fake_tui([ord("q")])
+        joined = " ".join("\n".join(win.texts).split())
+        self.assertIn("Run make test first, then gh pr merge 42", joined)
+        self.assertNotIn("**", joined)
+        self.assertIn("[md]", "\n".join(win.texts))
+
+        store.add_item(title="Cmd", detail="run `make` *.log **not bold", conversation_id="conv-auto")
+        win = self._run_fake_tui([ord("j"), ord("q")])
+        self.assertIn("run `make` *.log **not bold", "\n".join(win.texts))
+
+    def _wake_fakes(self, agent: dict[str, object], send_exit: int = 0, send_err: str = "") -> Path:
+        fake_bin = self.tmp / "wake-bin"
+        fake_bin.mkdir(exist_ok=True)
+        agent_json = self.tmp / "agent.json"
+        agent_json.write_text(json.dumps({"result": {"agent": agent}}), encoding="utf-8")
+        herdr = fake_bin / "herdr"
+        herdr.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1 $2" == "agent get" ]]; then cat "$FAKE_AGENT_JSON"; exit 0; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        sender = fake_bin / "herdr-send"
+        sender.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "%s\\n" "$*" >> "$FAKE_SEND_LOG"\n'
+            'if [[ -n "$FAKE_SEND_ERR" ]]; then echo "$FAKE_SEND_ERR" >&2; fi\n'
+            'exit "${FAKE_SEND_EXIT:-0}"\n',
+            encoding="utf-8",
+        )
+        herdr.chmod(0o755)
+        sender.chmod(0o755)
+        os.environ["HERDR_BIN_PATH"] = str(herdr)
+        os.environ["FAKE_AGENT_JSON"] = str(agent_json)
+        os.environ["FAKE_SEND_LOG"] = str(self.tmp / "send.log")
+        os.environ["FAKE_SEND_EXIT"] = str(send_exit)
+        os.environ["FAKE_SEND_ERR"] = send_err
+        os.environ["PATH"] = f"{fake_bin}:{os.environ.get('PATH', '')}"
+        os.environ.pop("WAITING_ON_YOU_SKIP_HERDR", None)
+        return self.tmp / "send.log"
+
+    def test_idle_agy_agent_is_handed_the_answer(self) -> None:
+        log = self._wake_fakes({"agent": "agy", "agent_status": "idle", "pane_id": "w1:p1"})
+        item = store.add_item(title="Plug in", conversation_id="conv-wake")
+        _target, _message, mode = store.answer_item(item.id)
+        self.assertEqual(mode, "sent")
+        self.assertEqual(store.drain_pending_answers(conversation_id="conv-wake"), [])
+        sent = log.read_text(encoding="utf-8")
+        self.assertIn("--type", sent)
+        self.assertIn("w1:p1", sent)
+        self.assertIn("marked done", sent)
+
+    def test_idle_codex_is_sent_to_without_typing(self) -> None:
+        log = self._wake_fakes({"agent": "codex", "agent_status": "idle", "pane_id": "w1:p1"})
+        item = store.add_item(title="Plug in", conversation_id="conv-wake")
+        _target, _message, mode = store.answer_item(item.id)
+        self.assertEqual(mode, "sent")
+        self.assertNotIn("--type", log.read_text(encoding="utf-8"))
+
+    def test_busy_agent_keeps_the_queue(self) -> None:
+        log = self._wake_fakes({"agent": "agy", "agent_status": "working", "pane_id": "w1:p1"})
+        item = store.add_item(title="Plug in", conversation_id="conv-wake")
+        _target, _message, mode = store.answer_item(item.id)
+        self.assertEqual(mode, "queued")
+        self.assertFalse(log.exists())
+        self.assertEqual(len(store.drain_pending_answers(conversation_id="conv-wake")), 1)
+
+    def test_idle_pax_is_not_sent_to(self) -> None:
+        log = self._wake_fakes({"agent": "pax", "agent_status": "idle", "pane_id": "w1:p1"})
+        item = store.add_item(title="Plug in", conversation_id="conv-wake")
+        _target, _message, mode = store.answer_item(item.id)
+        self.assertEqual(mode, "queued")
+        self.assertFalse(log.exists())
+
+    def test_failed_wake_queues_with_the_reason(self) -> None:
+        self._wake_fakes(
+            {"agent": "agy", "agent_status": "idle", "pane_id": "w1:p1"},
+            send_exit=1,
+            send_err="herdr-send: w1:p1 is blocked on a dialog",
+        )
+        item = store.add_item(title="Plug in", conversation_id="conv-wake")
+        _target, message, mode = store.answer_item(item.id)
+        self.assertEqual(mode, "queued")
+        self.assertIn("Not sent straight to the idle agent", message)
+        self.assertIn("blocked on a dialog", message)
+        pending = store.drain_pending_answers(conversation_id="conv-wake")
+        self.assertEqual(len(pending), 1)
+        self.assertIn("Not sent straight", pending[0].text)
+
     def test_answer_formatting_matches_claude_plugin(self) -> None:
         action = store.add_item(title="Plug in SD card", conversation_id="conv-1")
         self.assertEqual(
@@ -159,6 +354,46 @@ class WaitingOnYouTest(unittest.TestCase):
             store.format_answer_message(text_item, note="box-2"),
             f'The user replied on the "Waiting on you" pane: Enter host alias [{text_item.id}]\nbox-2',
         )
+
+    def test_note_at_the_cap_stays_inline(self) -> None:
+        item = store.add_item(title="Enter alias", text_answer=True, conversation_id="conv-1")
+        note = "y" * store.NOTE_OVERFLOW_CHARS
+        message = store.format_answer_message(item, note=note)
+        self.assertIn(note, message)
+        self.assertNotIn("saved to", message)
+
+    def test_long_reply_is_saved_to_a_file_and_named_in_the_answer(self) -> None:
+        item = store.add_item(title="Paste the log", text_answer=True, conversation_id="conv-1")
+        note = "x" * (store.NOTE_OVERFLOW_CHARS + 1)
+        message = store.format_answer_message(item, note=note)
+        lines = message.splitlines()
+        self.assertTrue(lines[0].startswith("The user replied"))
+        self.assertNotIn(note, message)
+        self.assertTrue(lines[1].startswith("Reply saved to "))
+        path = Path(lines[1].removeprefix("Reply saved to ").split(" ")[0])
+        self.assertEqual(path.parent, store.replies_dir())
+        self.assertEqual(path.read_text(encoding="utf-8"), note + "\n")
+
+    def test_long_note_with_choice_and_image_names_the_file_and_keeps_the_image(self) -> None:
+        item = store.add_item(title="Pick color", options=("peach", "mauve"), conversation_id="conv-1")
+        img = self.tmp / "shot.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        note = "z" * (store.NOTE_OVERFLOW_CHARS + 1)
+        _, _, mode = store.answer_item(item.id, choice="peach", note=note, images=(str(img),))
+        self.assertEqual(mode, "queued")
+        pending = store.drain_pending_answers(conversation_id="conv-1")
+        self.assertEqual(len(pending), 1)
+        self.assertNotIn(note, pending[0].text)
+        self.assertIn("Note: saved to ", pending[0].text)
+        self.assertIn(f"Image: {img}", pending[0].text)
+        self.assertEqual(pending[0].images, (str(img),))
+
+    def test_long_note_stays_inline_when_the_file_cannot_be_written(self) -> None:
+        (self.tmp / "replies").write_text("not a directory", encoding="utf-8")
+        item = store.add_item(title="Enter alias", text_answer=True, conversation_id="conv-1")
+        note = "w" * (store.NOTE_OVERFLOW_CHARS + 1)
+        message = store.format_answer_message(item, note=note)
+        self.assertIn(note, message)
 
     def test_hook_delivers_queued_answer_on_stop_and_pre_invocation(self) -> None:
         hook.handle_hook(

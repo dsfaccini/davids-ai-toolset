@@ -45,6 +45,7 @@ _RULE = (
     "Use `ask_user` only when you cannot continue without the answer.\n"
     "Never ask for a secret through `waiting_on_you_add`: answers land in the conversation transcript.\n"
     "Call `waiting_on_you_resolve` if you see the item done first, or it stops mattering.\n"
+    "When detail carries Markdown formatting (headings, lists, code), pass `markdown=True` so the pane renders it.\n"
     "When a command can wait for the item to be done, such as `gh pr checks 42 --watch`, "
     "run it with `shell` in background mode and pass the `Status:` path it prints to `waiting_on_you_add` "
     "as `watch` with `dismiss_on: [0]`, so a failed check leaves the item open, "
@@ -77,6 +78,8 @@ class _WaitingItem(Protocol):
     def options(self) -> tuple[str, ...] | None: ...
     @property
     def text_answer(self) -> bool: ...
+    @property
+    def markdown(self) -> bool: ...
     @property
     def created_at(self) -> float: ...
     @property
@@ -141,6 +144,7 @@ class _StoreModule(Protocol):
         unblocks: str | None = None,
         options: tuple[str, ...] | None = None,
         text_answer: bool = False,
+        markdown: bool = False,
         pane_id: str | None = None,
         conversation_id: str | None = None,
         cwd: str | None = None,
@@ -360,6 +364,7 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
             unblocks: str | None = None,
             options: list[str] | None = None,
             text_answer: bool = False,
+            markdown: bool = False,
             watch: str | None = None,
             dismiss_on: list[int] | None = None,
             route: _RouteArgs | None = None,
@@ -370,7 +375,8 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
             approve or merge something, plug in a device, pick between options, or give a value.
             Never ask for a secret: the answer lands in the transcript.
             With watch, the item clears itself when that background command ends. With route, a pressed option
-            with no note goes straight to the agent the route names. A message on your next turn tells you how a
+            with no note goes straight to the agent the route names. With `markdown=True`, detail renders
+            as Markdown in the pane. A message on your next turn tells you how a
             watch ended, that the user dismissed an item without answering, or that an answer went through its route.
 
             Args:
@@ -379,6 +385,8 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 unblocks: What you will do once it is answered.
                 options: Choices the user picks one of.
                 text_answer: The answer is a typed value (no done button). Ignored when options are given.
+                markdown: Detail is Markdown to render in the pane (headings, lists, code, tables, links).
+                    Omit, and detail shows exactly as written.
                 watch: The `Status:` path the shell tool printed for a background command that ends once the
                     item is done, such as `gh pr checks 42 --watch`.
                 dismiss_on: The exit codes of the watched command that clear the item. Omit to clear on any exit.
@@ -414,6 +422,7 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 unblocks=unblocks,
                 options=cleaned_options,
                 text_answer=(cleaned_options is None and text_answer),
+                markdown=markdown,
                 pane_id=self._pane_id(),
                 conversation_id=self._conversation_id(),
                 cwd=str(self.host.workspace),

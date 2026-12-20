@@ -31,6 +31,6 @@ python3 antigravity/waiting-on-you/scripts/popup.py answer ITEM_ID --choice "Yes
 
 Use `--note "your answer"` for a typed answer, or run `answer ITEM_ID` to mark an action done.
 
-While Codex is working, it picks up queued answers when the turn is about to end. An idle thread picks up answers on its next prompt. Dismissals and successful `woy-relay` deliveries appear on the next prompt. Background task watches are available in the Antigravity and Pax ports. The Codex port accepts image file paths from the shared popup as text.
+Items added with `markdown` render their detail as Markdown in the pane; plain detail shows as written. While Codex is working, it picks up queued answers when the turn is about to end. An idle thread is handed the answer straight away through `herdr-send` (session-syncer, no typing). Dismissals and successful `woy-relay` deliveries appear on the next prompt. Background task watches are available in the Antigravity and Pax ports. The Codex port accepts image file paths from the shared popup as text.
 
 Run the shared test suite with `bash antigravity/waiting-on-you/run-tests.test.sh`.

@@ -5,6 +5,11 @@ import type { Route, WaitingItem } from '../types'
 
 const PANE = 'waiting-on-you'
 const TITLE = 'Waiting on you'
+// Full-screen over the chat wherever the surface seats it that way (the
+// comfortable shape on a phone); docked beside the chat where it does not.
+// Escape closes it as the person's own close does; a typed, unsent note
+// survives that close (see the draft helpers below), so leaving loses nothing.
+const openFull = { id: PANE, title: TITLE, placement: 'full', focus: true, closeOnEscape: true } as const
 const items = atom({ plugin: 'waiting-on-you', key: 'items' }, [], {
   shape: 'items-2',
 })
@@ -14,6 +19,36 @@ const dismissing = atom({ plugin: 'waiting-on-you', key: 'dismissing' }, [], {
 // What the user has typed in each item's note field, by item id. It is not in
 // $.state, where reading it while drawing would redraw the pane on each key.
 const drafts = new Map<string, string>()
+// The same drafts mirrored into $.store, so a note typed but not sent survives
+// closing the pane or restarting Claude Code. The Map above stays what the pane
+// reads (store writes per key must not redraw it); the mirror is written whole
+// on each change, so concurrent writes cannot clobber each other.
+const persistedDrafts: Record<string, string> = {}
+const draftsKey = async ($: EngineInterface) => `drafts:${await $.session.id()}`
+
+const savedDrafts = (value: unknown): Record<string, string> =>
+  isRecord(value) && isRecord(value.notes)
+    ? Object.fromEntries(
+        Object.entries(value.notes).filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1] !== '',
+        ),
+      )
+    : {}
+
+const persistDrafts = async ($: EngineInterface): Promise<void> => {
+  await $.store.set(await draftsKey($), { savedAt: await $.clock.now(), notes: { ...persistedDrafts } })
+}
+
+const setDraft = async ($: EngineInterface, id: string, textValue: string): Promise<void> => {
+  if (textValue !== '') {
+    drafts.set(id, textValue)
+    persistedDrafts[id] = textValue
+  } else {
+    drafts.delete(id)
+    delete persistedDrafts[id]
+  }
+  await persistDrafts($)
+}
 // Lines for the agent about items the user dismissed, or answered through a
 // relay, attached to the next prompt so neither starts a turn.
 const asideNotes: string[] = []
@@ -340,7 +375,7 @@ const take = async ($: EngineInterface, id: string): Promise<boolean> => {
     },
     { lasts: 'transcript' },
   )
-  drafts.delete(id)
+  await setDraft($, id, '')
   if (isEmptied) {
     await $.ui.close({ id: PANE })
   }
@@ -384,6 +419,44 @@ const relay = async ($: EngineInterface, item: WaitingItem, route: Route, choice
   }
 }
 
+// A note longer than this reaches the agent as a saved file instead of inline text, as in the
+// shared Python store. The count is the JS string length.
+// The mod has no filesystem API, so saveLongNote runs python3 by argv through $.process.run:
+// the note goes hex-encoded, as the relay payload does, and the process prints the saved path
+// under the same state folder the Python store uses. Undefined when python3 cannot run or the
+// save fails, so the caller keeps the note inline instead of losing it.
+const NOTE_OVERFLOW_CHARS = 4000
+const SAVE_TIMEOUT_MS = 10_000
+let saveCount = 0
+
+const SAVE_SCRIPT = `import os, sys
+data = bytes.fromhex(sys.argv[2])
+override = os.environ.get("WAITING_ON_YOU_STATE_FILE")
+if override:
+    base = os.path.join(os.path.dirname(os.path.abspath(os.path.expanduser(override))), "replies")
+else:
+    base = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "waiting-on-you", "replies")
+os.makedirs(base, exist_ok=True)
+path = os.path.join(base, sys.argv[1])
+with open(path, "wb") as reply_file:
+    reply_file.write(data + b"\\n")
+print(path)`
+
+const saveLongNote = async ($: EngineInterface, item: WaitingItem, note: string): Promise<string | undefined> => {
+  saveCount++
+  const name = `reply-${item.id}-${await $.clock.now()}-${saveCount}.txt`
+  try {
+    const ran = await $.process.run(['python3', '-c', SAVE_SCRIPT, name, hex(note)], { timeoutMs: SAVE_TIMEOUT_MS })
+    if (ran.exitCode !== 0) {
+      return undefined
+    }
+    const path = lastLine(ran.stdout)
+    return path === 'no output' ? undefined : path
+  } catch {
+    return undefined
+  }
+}
+
 const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, typed?: string) => {
   const note = text(typed ?? drafts.get(item.id))
   if (choice === undefined && note === undefined && (typed !== undefined || item.textAnswer === true)) {
@@ -408,13 +481,22 @@ const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, ty
     await remember($, item.id)
     return
   }
+  const savedPath =
+    note !== undefined && note.length > NOTE_OVERFLOW_CHARS ? await saveLongNote($, item, note) : undefined
+  const savedNote =
+    savedPath !== undefined && note !== undefined
+      ? `saved to ${savedPath} (${note.length} characters) because it is long; read that file for the full text`
+      : undefined
+  const noteLine =
+    note === undefined ? undefined : savedNote !== undefined ? `Note: ${savedNote}.` : `Note: ${note}`
+  const replyLine = savedNote !== undefined ? `Reply ${savedNote}.` : note
   const head = `on the "${TITLE}" pane: ${item.title} [${item.id}]`
   const lines =
     choice === undefined
       ? typed !== undefined || item.textAnswer === true
-        ? [`The user replied ${head}`, note]
-        : [`The user marked done ${head}`, note && `Note: ${note}`]
-      : [`The user picked "${choice}" ${head}`, note && `Note: ${note}`]
+        ? [`The user replied ${head}`, replyLine]
+        : [`The user marked done ${head}`, noteLine]
+      : [`The user picked "${choice}" ${head}`, noteLine]
   const routed = route && why && `Routed to ${route.agent}, not relayed: ${why}.`
   // This plugin's own prompt skips its prompt.submit hook, so the lines waiting for
   // the next prompt go in its text.
@@ -443,7 +525,10 @@ export const register: Register = on => {
     const dismissed = new Set<string>()
     for (const key of await $.store.keys()) {
       const value = await $.store.get(key)
-      if ((key.startsWith('items:') || key.startsWith('dismissed:')) && now - savedAt(value) > SAVED_FOR_MS) {
+      if (
+        (key.startsWith('items:') || key.startsWith('dismissed:') || key.startsWith('drafts:')) &&
+        now - savedAt(value) > SAVED_FOR_MS
+      ) {
         await $.store.delete(key)
       } else if (key.startsWith('dismissed:')) {
         savedIds(value).forEach(id => dismissed.add(id))
@@ -467,14 +552,35 @@ export const register: Register = on => {
         await $.store.delete(key)
       }
     }
+    // Notes typed before a restart come back into their fields.
+    const openItems = await read($, items)
+    const storedDrafts = savedDrafts(await $.store.get(await draftsKey($)))
+    for (const item of openItems) {
+      const typed = storedDrafts[item.id]
+      if (typed !== undefined) {
+        drafts.set(item.id, typed)
+      }
+    }
+    for (const id of Object.keys(persistedDrafts)) {
+      delete persistedDrafts[id]
+    }
+    Object.assign(
+      persistedDrafts,
+      Object.fromEntries(
+        openItems.flatMap(item => {
+          const typed = storedDrafts[item.id]
+          return typed === undefined ? [] : [[item.id, typed]]
+        }),
+      ),
+    )
     if ((await read($, items)).length > 0) {
-      void $.ui.open({ id: PANE, title: TITLE })
+      void $.ui.open(openFull)
     }
     await $.tool.register({
       name: 'add',
       isDeferred: false,
       description: [
-        `Put an action or a question for the user on the "${TITLE}" pane beside the chat, then keep working.`,
+        `Put an action or a question for the user on the "${TITLE}" pane, then keep working.`,
         'Use it for anything you need from the user that does not block you right now: run a command, approve or merge something, plug in a device, pick between options, give a value.',
         'Chat text scrolls away while you keep working; the pane keeps the item in view until the user answers it.',
         'Use AskUserQuestion instead only when you cannot continue without the answer.',
@@ -627,7 +733,7 @@ export const register: Register = on => {
     }
     const createdAt = await $.clock.now()
     await update($, items, list => [...list, { ...item, createdAt }], { lasts: 'transcript' })
-    void $.ui.open({ id: PANE, title: TITLE })
+    void $.ui.open(openFull)
 
     return {
       result: `Added as ${item.id}. Keep working; a prompt will tell you when the user answers it.`,
@@ -660,7 +766,7 @@ export const register: Register = on => {
       <Box>
         <Text bold>{list.length} waiting on you</Text>
         <Text dimColor> · {first.title} </Text>
-        <Button key="show" label="show" onPress={() => $.ui.open({ id: PANE, title: TITLE })} />
+        <Button key="show" label="show" onPress={() => $.ui.open(openFull)} />
       </Box>
     )
   })
@@ -681,7 +787,9 @@ export const register: Register = on => {
         ) : (
           <Text dimColor>
             {Client === undefined
-              ? 'Click a button. Keyboard: ctrl+x tab, then Tab / Shift+Tab, Enter.'
+              ? e.props.placement === 'full'
+                ? 'Tap a button or a field. Escape closes.'
+                : 'Click a button. Keyboard: ctrl+x tab, then Tab / Shift+Tab, Enter.'
               : 'Click a button or a field. Pasted text goes to the dialog.'}
           </Text>
         )}
@@ -736,7 +844,7 @@ export const register: Register = on => {
                 rows={3}
                 {...noteLabels(item)}
                 onInput={value => {
-                  drafts.set(item.id, value)
+                  void setDraft($, item.id, value)
                 }}
                 onSubmit={value => finish($, item, undefined, value)}
               />
@@ -758,7 +866,7 @@ export const register: Register = on => {
   on('ui.message', async ($, e, next) => {
     const item = (await read($, items)).find(one => noteKey(one) === e.element)
     if (item !== undefined && isRecord(e.data) && typeof e.data.text === 'string') {
-      drafts.set(item.id, e.data.text)
+      await setDraft($, item.id, e.data.text)
       if (e.data.isSubmitted === true) {
         await finish($, item, undefined, e.data.text)
       }
