@@ -28,6 +28,7 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 
 ### Antigravity plugins
 
+- [last-message-time](antigravity/last-message-time): on the first model call of a turn, reports when the last message was sent, after a resume or a long idle.
 - [sfw-package-manager-guard](antigravity/sfw-package-manager-guard): native Antigravity plugin blocking package installs that bypass Socket Firewall shims.
 - [shell-guards](antigravity/shell-guards): native Antigravity plugin running `shell-guards` before shell and file tool calls.
 - [waiting-on-you](antigravity/waiting-on-you): native Antigravity plugin for non-blocking user asks via MCP tools, `/statusline`, lifecycle hooks, and a herdr pane TUI.

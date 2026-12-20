@@ -1,0 +1,11 @@
+{
+  "name": "last-message-time",
+  "displayName": "Last Message Time",
+  "description": "On the first model call of a turn, reports when the last message in the conversation was sent, when it is over 15 minutes old.",
+  "version": "0.1.0",
+  "author": {
+    "name": "David Faccini",
+    "url": "https://github.com/dsfaccini"
+  },
+  "repository": "https://github.com/dsfaccini/davids-ai-toolset"
+}

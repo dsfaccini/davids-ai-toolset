@@ -1,0 +1,19 @@
+{
+  "last-message-time": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/last_message.py",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/last_message.py",
+        "timeout": 10
+      }
+    ]
+  }
+}
