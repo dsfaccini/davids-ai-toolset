@@ -5,13 +5,18 @@ from __future__ import annotations
 
 import contextlib
 import curses
+import fcntl
 import io
 import json
 import os
+import pty
+import select
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 import uuid
@@ -194,7 +199,7 @@ class WaitingOnYouTest(unittest.TestCase):
     def test_draft_notes_persist_across_popup_sessions(self) -> None:
         item = store.add_item(title="Draft me", conversation_id="conv-draft")
         self._run_fake_tui([ord("n"), ord("q")], wch_events=[*"draft text", "\r"])
-        self.assertEqual(store.load_drafts(), {item.id: ("draft text", ())})
+        self.assertEqual(store.load_drafts(), {item.id: (("draft text",), ())})
 
         win = self._run_fake_tui([ord("\n")])
         self.assertIn("draft text", "\n".join(win.texts))
@@ -206,7 +211,7 @@ class WaitingOnYouTest(unittest.TestCase):
     def test_draft_clears_when_the_item_leaves(self) -> None:
         item = store.add_item(title="Once", conversation_id="conv-draft2")
         store.save_draft(item.id, "keep", ("/tmp/a.png",))
-        self.assertEqual(store.load_drafts(), {item.id: ("keep", ("/tmp/a.png",))})
+        self.assertEqual(store.load_drafts(), {item.id: (("keep",), ("/tmp/a.png",))})
         store.resolve_item(item.id)
         self.assertEqual(store.load_drafts(), {})
 
@@ -214,6 +219,65 @@ class WaitingOnYouTest(unittest.TestCase):
         store.save_draft(other.id, "bye")
         store.dismiss_item(other.id)
         self.assertEqual(store.load_drafts(), {})
+
+    def test_draft_multinotes_persist_and_legacy_note_loads(self) -> None:
+        item = store.add_item(title="Multi draft", conversation_id="conv-multi-draft")
+        self._run_fake_tui(
+            [ord("n"), ord("n"), ord("q")],
+            wch_events=[*"first note", "\r", None, *"second note", "\r", None],
+        )
+        self.assertEqual(store.load_drafts(), {item.id: (("first note", "second note"), ())})
+
+        win = self._run_fake_tui([ord("\n")])
+        joined = "\n".join(win.texts)
+        self.assertIn("[2 notes]", joined)
+        self.assertIn("1. first note", joined)
+        self.assertIn("2. second note", joined)
+        [pending] = store.drain_pending_answers(conversation_id="conv-multi-draft")
+        self.assertTrue(pending.text.endswith("Notes:\n- first note\n- second note"), pending.text)
+        self.assertEqual(store.load_drafts(), {})
+
+        legacy = store.add_item(title="Legacy", conversation_id="conv-multi-draft")
+        raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+        raw["drafts"] = {legacy.id: {"note": "from older version"}}
+        self.state_file.write_text(json.dumps(raw), encoding="utf-8")
+        self.assertEqual(store.load_drafts(), {legacy.id: (("from older version",), ())})
+
+    def test_multinotes_formatting_overflow_and_route(self) -> None:
+        action = store.add_item(title="Review plan", conversation_id="conv-mn")
+        self.assertEqual(
+            store.format_answer_message(action, notes=("first", "second")),
+            f'The user marked done on the "Waiting on you" pane: Review plan [{action.id}]\nNotes:\n- first\n- second',
+        )
+        self.assertEqual(
+            store.format_answer_message(action, notes=("line1\nline2", "second")),
+            f'The user marked done on the "Waiting on you" pane: Review plan [{action.id}]\nNotes:\n- line1\n  line2\n- second',
+        )
+
+        choice_item = store.add_item(title="Pick", options=("a", "b"), conversation_id="conv-mn")
+        self.assertEqual(
+            store.format_answer_message(choice_item, choice="a", notes=("one", "two")),
+            f'The user picked "a" on the "Waiting on you" pane: Pick [{choice_item.id}]\nNotes:\n- one\n- two',
+        )
+
+        text_item = store.add_item(title="Feedback", text_answer=True, conversation_id="conv-mn")
+        self.assertEqual(
+            store.format_answer_message(text_item, notes=("alpha", "beta")),
+            f'The user replied on the "Waiting on you" pane: Feedback [{text_item.id}]\n- alpha\n- beta',
+        )
+
+        long_notes = ("a" * 2500, "b" * 2500)
+        overflow = store.format_answer_message(action, notes=long_notes)
+        self.assertIn("Notes: saved to ", overflow)
+        saved_path = Path(overflow.splitlines()[1].removeprefix("Notes: saved to ").split(" ")[0])
+        self.assertEqual(saved_path.read_text(encoding="utf-8"), f"- {'a' * 2500}\n- {'b' * 2500}\n")
+
+        self._fake_relay()
+        routed = self._routed("Ship?")
+        _, message, mode = store.answer_item(routed.id, choice="yes", notes=("wait", "check logs"))
+        self.assertEqual(mode, "queued")
+        self.assertIn("Notes:\n- wait\n- check logs", message)
+        self.assertTrue(message.endswith("Routed to gates-mgr, not relayed: the user added a note or an image."))
 
     def test_markdown_detection_signals(self) -> None:
         self.assertTrue(popup._md_looks_like("Run **make test** first"))
@@ -766,6 +830,27 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertIn('The user picked "staging"', pending[0].text)
         self.assertIn("Note: verify first", pending[0].text)
 
+        item2 = store.add_item(title="Multi CLI", conversation_id="conv-cli")
+        subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "popup.py"),
+                "answer",
+                item2.id,
+                "--note",
+                "alpha",
+                "--note",
+                "beta",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=True,
+        )
+        [pending2] = store.drain_pending_answers(conversation_id="conv-cli")
+        self.assertTrue(pending2.text.endswith("Notes:\n- alpha\n- beta"), pending2.text)
+
     def test_current_herdr_pane_prefers_active_pane_env(self) -> None:
         os.environ["HERDR_PANE_ID"] = "w1:p99"
         os.environ["HERDR_ACTIVE_PANE_ID"] = "w1:p2"
@@ -915,7 +1000,7 @@ class WaitingOnYouTest(unittest.TestCase):
     def test_tui_ctrl_w_kitty_alt_backspace_and_shift_enter_in_note(self) -> None:
         item = store.add_item(title="Explain", text_answer=True, conversation_id="conv-kitty")
         self._run_fake_tui(
-            [ord("n")],
+            [ord("n"), ord("\n")],
             wch_events=[
                 *"one two",
                 "\x17",  # Ctrl+W deletes "two"
@@ -994,14 +1079,174 @@ class WaitingOnYouTest(unittest.TestCase):
 
         # Ctrl+V inside `_prompt_line` attaches img2 alongside typed text.
         item2 = store.add_item(title="Explain screenshot", text_answer=True, conversation_id="conv-img")
-        win2 = self._run_fake_tui([ord("n")], wch_events=["o", "k", "\x16", "\n"])
-        self.assertEqual(win2.getch_calls, 1)
+        win2 = self._run_fake_tui([ord("n"), ord("\n")], wch_events=["o", "k", "\x16", "\n"])
+        self.assertEqual(win2.getch_calls, 2)
         pending2 = store.drain_pending_answers(conversation_id="conv-img")
         self.assertEqual(len(pending2), 1)
         self.assertEqual(pending2[0].images, (str(img2),))
         self.assertIn("ok", pending2[0].text)
         self.assertIn(f"Image: {img2}", pending2[0].text)
         self.assertIn(item2.id, pending2[0].text)
+
+    def test_tui_edit_single_note_updates_and_clears(self) -> None:
+        item = store.add_item(title="Single edit", conversation_id="conv-edit1")
+        # `e` with no notes flashes hint; `n` adds one; `e` edits directly; clearing deletes it.
+        win = self._run_fake_tui(
+            [ord("e"), ord("n"), ord("e"), ord("e"), ord("q")],
+            wch_events=[
+                *"first",
+                "\n",
+                None,
+                *" v2",
+                "\n",
+                None,
+                *("\x7f" * 8),
+                "\n",
+                None,
+            ],
+        )
+        joined = "\n".join(win.texts)
+        self.assertIn("No notes to edit", joined)
+        self.assertIn("Note: first v2", joined)
+        self.assertEqual(store.load_drafts(), {})
+
+        # Verify updated single note is sent on Enter.
+        self._run_fake_tui(
+            [ord("n"), ord("e"), ord("\n")],
+            wch_events=[*"hello", "\n", None, *" world", "\n", None],
+        )
+        [pending] = store.drain_pending_answers(conversation_id="conv-edit1")
+        self.assertTrue(pending.text.endswith("Note: hello world"), pending.text)
+
+    def test_tui_edit_picker_number_arrow_delete_and_cancel(self) -> None:
+        item = store.add_item(title="Pick notes", conversation_id="conv-picker")
+        win = self._run_fake_tui(
+            [
+                ord("n"),
+                ord("n"),
+                ord("n"),
+                ord("e"),
+                ord("2"),  # picker: press 2 to edit note 2 directly
+                ord("e"),
+                27,  # picker: raw CSI Down (to note 2)
+                curses.KEY_DOWN,  # picker: Down (to note 3)
+                ord("\n"),  # picker: Enter to edit note 3
+                ord("e"),
+                ord("d"),  # picker: delete note 1
+                27,  # picker: lone Esc cancels picker without closing TUI
+                ord("r"),  # submit remaining 2 notes alone
+            ],
+            wch_events=[
+                *"one",
+                "\n",
+                None,
+                *"two",
+                "\n",
+                None,
+                *"three",
+                "\n",
+                None,
+                *" edited",
+                "\n",
+                None,
+                "[",
+                "B",
+                *" edited",
+                "\n",
+                None,
+                None,  # lone Esc in picker
+            ],
+        )
+        self.assertIn("Edit note: 1-3", "\n".join(win.texts))
+        [pending] = store.drain_pending_answers(conversation_id="conv-picker")
+        self.assertEqual(
+            pending.text,
+            f'The user replied on the "Waiting on you" pane: Pick notes [{item.id}]\n- two edited\n- three edited',
+        )
+
+    def test_tui_text_answer_multinotes_and_direct_enter(self) -> None:
+        multi = store.add_item(title="Multi reply", text_answer=True, conversation_id="conv-ta")
+        self._run_fake_tui(
+            [ord("n"), ord("n"), ord("\n")],
+            wch_events=[*"first point", "\n", None, *"second point", "\n", None],
+        )
+        [pending] = store.drain_pending_answers(conversation_id="conv-ta")
+        self.assertEqual(
+            pending.text,
+            f'The user replied on the "Waiting on you" pane: Multi reply [{multi.id}]\n- first point\n- second point',
+        )
+
+        quick = store.add_item(title="Quick reply", text_answer=True, conversation_id="conv-ta")
+        self._run_fake_tui([ord("\n")], wch_events=[*"just one", "\n"])
+        [pending_q] = store.drain_pending_answers(conversation_id="conv-ta")
+        self.assertEqual(
+            pending_q.text,
+            f'The user replied on the "Waiting on you" pane: Quick reply [{quick.id}]\njust one',
+        )
+
+    def test_pty_multinote_add_edit_and_submit(self) -> None:
+        item = store.add_item(
+            title="Review link item",
+            detail="Check [docs](https://example.com/docs) before shipping.",
+            markdown=True,
+            conversation_id="conv-pty",
+        )
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPTS_DIR / "popup.py")],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        captured = bytearray()
+
+        def drain(wait_s: float) -> None:
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master_fd], [], [], 0.05)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                captured.extend(chunk)
+
+        try:
+            drain(0.5)
+            for payload, pause in (
+                (b"n", 0.15),
+                (b"first note\r", 0.25),
+                (b"n", 0.15),
+                (b"second note\r", 0.25),
+                (b"e", 0.15),
+                (b"2", 0.15),
+                (b"\x7f\x7f\x7f\x7fupdated\r", 0.25),
+                (b"\r", 0.4),
+            ):
+                os.write(master_fd, payload)
+                drain(pause)
+            rc = proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master_fd)
+
+        self.assertEqual(rc, 0, captured.decode("utf-8", errors="replace"))
+        [pending] = store.drain_pending_answers(conversation_id="conv-pty")
+        self.assertEqual(
+            pending.text,
+            f'The user marked done on the "Waiting on you" pane: Review link item [{item.id}]\nNotes:\n- first note\n- second updated',
+        )
 
     def test_queue_delivery_skips_herdr_prompt_and_preserves_images(self) -> None:
         log_file = self.tmp / "herdr-queue.log"

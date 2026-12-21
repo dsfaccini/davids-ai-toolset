@@ -1,6 +1,6 @@
 {
   "name": "waiting-on-you",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "description": "Keep working while the user answers actions and questions in the waiting-on-you pane.",
   "mcpServers": "./.mcp.json",
   "interface": {

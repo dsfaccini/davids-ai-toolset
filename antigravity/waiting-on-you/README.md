@@ -75,14 +75,15 @@ The selected item opens with the local date and time it was added, to the minute
 
 - `↑`/`↓` or `j`/`k`: select item
 - `PgUp`/`PgDn`: scroll the selected item's detail when it runs past the pane
-- `Enter`: mark done (or pick first option / prompt for text answer)
+- `Enter`: mark done (or pick first option; on a text-answer item, submit saved notes/images or prompt for a single answer when none are saved)
 - `1`-`9`: pick numbered option
-- `n`: add/edit optional note (or submit text answer); while typing, `Ctrl+V` attaches a clipboard image and `Option+Backspace` (Esc then DEL) deletes a word. Pasted or dictated text stays in the note with its line breaks as spaces: the TUI turns on bracketed paste, and reads a line break followed at once by more input as text, not Enter. A paste in the item list is ignored.
+- `n`: add a new saved note without sending (repeatable for multiple notes, including on text-answer items); while typing, `Ctrl+V` attaches a clipboard image and `Option+Backspace` (Esc then DEL) deletes a word. Pasted or dictated text stays in the note with its line breaks as spaces: the TUI turns on bracketed paste, and reads a line break followed at once by more input as text, not Enter. A paste in the item list is ignored.
+- `e`: edit a saved note (edits directly when there is one; with 2+ notes, opens a quick picker where `1`-`9` or `↑`/`↓` + `Enter` edits, `d`/`Backspace` deletes, and `Esc` cancels). Clearing a note's text and pressing `Enter` deletes it. Multiple notes are sent to the agent as a bulleted list (`Notes:` / `- ...`).
 - `Ctrl+V`: attach a clipboard image to the selected item (via `cc-clip paste`, `pngpaste`, `wl-paste`, or `xclip`)
-- `r`: reply with note/image alone
+- `r`: reply with saved notes/images alone (or prompt once if none are saved)
 - `d`: dismiss without answering, after a `y`/`n` confirmation; the agent learns of it from a system message on its next turn
 - `c`: copy detail to clipboard
-- A note or image you attach but do not send stays on the item when the popup closes; reopening shows it again (`n` edits it). It clears when the item is answered, dismissed, or resolved.
+- Saved notes and attached images stay on the item when the popup closes; reopening shows them again (`n` adds another, `e` edits). They clear when the item is answered, dismissed, or resolved.
 - `a`: toggle focused pane vs all panes
 - `q` / `Esc`: close popup (also closes itself once no items remain in the current view). Only an Esc pressed on its own closes the popup or cancels the note being typed; an escape sequence such as `Option+Backspace` does neither.
 

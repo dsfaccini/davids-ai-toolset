@@ -14,7 +14,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -244,13 +244,17 @@ class StoreState:
     pending_answers: list[PendingAnswer]
     pane_sessions: dict[str, dict[str, str]]
     pending_notices: list[PendingNotice]
-    drafts: dict[str, tuple[str | None, tuple[str, ...]]]
+    drafts: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]
 
 
 def clean_text(value: object) -> str | None:
     if not isinstance(value, str):
         return None
-    stripped = value.strip()
+    # Drop C0 controls except tab/newline, and DEL: item text is rendered to a terminal, and a raw ESC or BEL
+    # in it would reach the terminal as an escape sequence (an OSC 52 clipboard write smuggled in a link URL).
+    stripped = "".join(
+        ch for ch in value if ch in "\t\n" or (ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    ).strip()
     return stripped if stripped else None
 
 
@@ -263,6 +267,24 @@ def clean_texts(value: object) -> tuple[str, ...] | None:
         if cleaned is not None:
             out.append(cleaned)
     return tuple(out) if out else None
+
+
+def _clean_notes(value: str | Sequence[str] | None) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        cleaned = clean_text(value)
+        return (cleaned,) if cleaned is not None else ()
+    out: list[str] = []
+    for entry in value:
+        cleaned = clean_text(entry)
+        if cleaned is not None:
+            out.append(cleaned)
+    return tuple(out)
+
+
+def _format_bullet_notes(notes: tuple[str, ...]) -> str:
+    return "\n".join("- " + entry.replace("\n", "\n  ") for entry in notes)
 
 
 def clean_route(value: object, options: tuple[str, ...] | None) -> Route | None:
@@ -372,19 +394,24 @@ def _load_unlocked(path: Path, now: float) -> StoreState:
             if entry_map:
                 pane_sessions[pane_key] = entry_map
 
-    # Drafts (a typed-but-unsent note and its images) belong to open items
-    # only; one whose item has left, or expired with it, drops here.
-    drafts: dict[str, tuple[str | None, tuple[str, ...]]] = {}
+    # Drafts (typed-but-unsent notes and images) belong to open items only;
+    # one whose item has left, or expired with it, drops here.
+    drafts: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
     raw_drafts = raw.get("drafts")
     if isinstance(raw_drafts, dict):
         item_ids = {item.id for item in items}
         for draft_id, draft_value in raw_drafts.items():
             if not isinstance(draft_id, str) or draft_id not in item_ids or not isinstance(draft_value, dict):
                 continue
-            draft_note = clean_text(draft_value.get("note"))
+            raw_notes = draft_value.get("notes")
+            if isinstance(raw_notes, list):
+                draft_notes = clean_texts(raw_notes) or ()
+            else:
+                legacy_note = clean_text(draft_value.get("note"))
+                draft_notes = (legacy_note,) if legacy_note is not None else ()
             draft_images = clean_texts(draft_value.get("images")) or ()
-            if draft_note is not None or draft_images:
-                drafts[draft_id] = (draft_note, draft_images)
+            if draft_notes or draft_images:
+                drafts[draft_id] = (draft_notes, draft_images)
 
     return StoreState(
         items=items,
@@ -405,10 +432,15 @@ def _save_unlocked(path: Path, state: StoreState) -> None:
         "paneSessions": state.pane_sessions,
         "drafts": {
             draft_id: {
-                **({"note": draft_note} if draft_note is not None else {}),
+                **({"notes": list(draft_notes)} if draft_notes else {}),
+                **(
+                    {"note": draft_notes[0] if len(draft_notes) == 1 else _format_bullet_notes(draft_notes)}
+                    if draft_notes
+                    else {}
+                ),
                 **({"images": list(draft_images)} if draft_images else {}),
             }
-            for draft_id, (draft_note, draft_images) in state.drafts.items()
+            for draft_id, (draft_notes, draft_images) in state.drafts.items()
         },
     }
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
@@ -647,24 +679,28 @@ def list_items(
         return matched
 
 
-def load_drafts() -> dict[str, tuple[str | None, tuple[str, ...]]]:
+def load_drafts() -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
     """Unsent notes and attached images by item id, as the popup left them."""
     with _locked_state() as (_path, state):
         return dict(state.drafts)
 
 
-def save_draft(item_id: str, note: str | None, images: tuple[str, ...] = ()) -> None:
+def save_draft(
+    item_id: str,
+    note: str | Sequence[str] | None = None,
+    images: tuple[str, ...] = (),
+) -> None:
     """Replace an item's unsent draft; an empty one clears it."""
     cleaned_id = clean_text(item_id)
     if cleaned_id is None:
         return
-    cleaned_note = clean_text(note)
+    cleaned_notes = _clean_notes(note)
     cleaned_images = tuple(path for path in (clean_text(image) for image in images) if path is not None)
     with _locked_state() as (path, state):
-        if cleaned_note is None and not cleaned_images:
+        if not cleaned_notes and not cleaned_images:
             state.drafts.pop(cleaned_id, None)
         else:
-            state.drafts[cleaned_id] = (cleaned_note, cleaned_images)
+            state.drafts[cleaned_id] = (cleaned_notes, cleaned_images)
         _save_unlocked(path, state)
 
 
@@ -686,38 +722,60 @@ def format_answer_message(
     *,
     choice: str | None = None,
     note: str | None = None,
+    notes: Sequence[str] = (),
     note_alone: bool = False,
     images: tuple[str, ...] = (),
 ) -> str:
     cleaned_choice = clean_text(choice)
-    cleaned_note = clean_text(note)
+    cleaned_notes = _clean_notes(notes)
+    cleaned_single = clean_text(note)
+    if cleaned_single is not None:
+        cleaned_notes = (cleaned_single, *cleaned_notes)
     cleaned_images = tuple(p for p in (clean_text(i) for i in images) if p is not None)
+
+    is_multi = len(cleaned_notes) > 1
+    note_body: str | None = None
+    if is_multi:
+        note_body = _format_bullet_notes(cleaned_notes)
+    elif cleaned_notes:
+        note_body = cleaned_notes[0]
+
     # An over-long note is saved to a file; the answer names the file instead of carrying the text.
     # Images need no such move: they already reach the agent as paths, never as inline bytes here.
     saved_note: str | None = None
-    if cleaned_note is not None and len(cleaned_note) > NOTE_OVERFLOW_CHARS:
-        saved_path = _save_long_note(cleaned_note)
+    if note_body is not None and len(note_body) > NOTE_OVERFLOW_CHARS:
+        saved_path = _save_long_note(note_body)
         if saved_path is not None:
             saved_note = (
-                f"saved to {saved_path} ({len(cleaned_note)} characters) because it is long; "
+                f"saved to {saved_path} ({len(note_body)} characters) because it is long; "
                 "read that file for the full text"
             )
     head = f'on the "{TITLE}" pane: {item.title} [{item.id}]'
     lines: list[str] = []
     if cleaned_choice is not None:
         lines.append(f'The user picked "{cleaned_choice}" {head}')
-        if cleaned_note is not None:
-            lines.append(f"Note: {saved_note}." if saved_note is not None else f"Note: {cleaned_note}")
+        if note_body is not None:
+            if saved_note is not None:
+                lines.append(f"{'Notes' if is_multi else 'Note'}: {saved_note}.")
+            elif is_multi:
+                lines.append(f"Notes:\n{note_body}")
+            else:
+                lines.append(f"Note: {note_body}")
     elif note_alone or item.text_answer:
-        if cleaned_note is None and not cleaned_images:
+        if note_body is None and not cleaned_images:
             raise ValueError("a non-empty reply is required")
         lines.append(f"The user replied {head}")
-        if cleaned_note is not None:
-            lines.append(f"Reply {saved_note}." if saved_note is not None else cleaned_note)
+        if note_body is not None:
+            lines.append(f"Reply {saved_note}." if saved_note is not None else note_body)
     else:
         lines.append(f"The user marked done {head}")
-        if cleaned_note is not None:
-            lines.append(f"Note: {saved_note}." if saved_note is not None else f"Note: {cleaned_note}")
+        if note_body is not None:
+            if saved_note is not None:
+                lines.append(f"{'Notes' if is_multi else 'Note'}: {saved_note}.")
+            elif is_multi:
+                lines.append(f"Notes:\n{note_body}")
+            else:
+                lines.append(f"Note: {note_body}")
     for image_path in cleaned_images:
         lines.append(f"Image: {image_path}")
     return "\n".join(lines)
@@ -918,6 +976,7 @@ def answer_item(
     *,
     choice: str | None = None,
     note: str | None = None,
+    notes: Sequence[str] = (),
     note_alone: bool = False,
     images: tuple[str, ...] = (),
 ) -> tuple[WaitingItem, str, str]:
@@ -957,15 +1016,17 @@ def answer_item(
             target,
             choice=choice,
             note=note,
+            notes=notes,
             note_alone=note_alone,
             images=cleaned_images,
         )
         state.items = remaining
         state.drafts.pop(target.id, None)
+        has_notes = clean_text(note) is not None or bool(_clean_notes(notes))
         if target.route is not None:
             if cleaned_choice is None:
                 why = "the user answered without picking an option"
-            elif clean_text(note) is not None or cleaned_images:
+            elif has_notes or cleaned_images:
                 why = "the user added a note or an image"
         if target.route is not None and why is not None:
             message = f"{message}\nRouted to {target.route.agent}, not relayed: {why}."

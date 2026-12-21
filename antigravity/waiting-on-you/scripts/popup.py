@@ -16,6 +16,7 @@ import sys
 import textwrap
 import time
 import traceback
+from collections.abc import Sequence
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -652,13 +653,14 @@ def _draw_tui(
     stdscr: curses.window,
     items: list[store.WaitingItem],
     selected: int,
-    notes: dict[str, str],
+    notes: dict[str, list[str]],
     images: dict[str, list[str]],
     *,
     show_all: bool,
     pane_id: str | None,
     flash: str,
     scroll: int = 0,
+    note_pick_idx: int | None = None,
     link_spans_out: list[tuple[int, int, str, str, int]] | None = None,
 ) -> int:
     stdscr.erase()
@@ -698,8 +700,9 @@ def _draw_tui(
         badges: list[str] = []
         if item.markdown or (item.detail is not None and _md_looks_like(item.detail)):
             badges.append("md")
-        if notes.get(item.id):
-            badges.append("note")
+        item_notes = notes.get(item.id)
+        if item_notes:
+            badges.append("note" if len(item_notes) == 1 else f"{len(item_notes)} notes")
         item_imgs = images.get(item.id)
         if item_imgs:
             badges.append(f"{len(item_imgs)} img")
@@ -764,27 +767,55 @@ def _draw_tui(
         body.append((2, []))
         put_wrapped(f"a pick with no note goes straight to {current.route.agent}", curses.A_DIM)
 
+    saved_notes = notes.get(current.id, [])
+    saved_images = images.get(current.id, [])
+
     body.append((2, []))
     if current.options is not None:
         btn_line = "  ".join(f"[{i + 1}] {opt}" for i, opt in enumerate(current.options))
         put_wrapped(btn_line, curses.color_pair(1) | curses.A_BOLD)
     elif current.text_answer:
-        put_wrapped("[Enter / n] Type answer", curses.color_pair(1) | curses.A_BOLD)
+        parts = ["[Enter] Send reply" if (saved_notes or saved_images) else "[Enter] Type answer", "[n] New note"]
+        if saved_notes:
+            parts.append("[e] Edit note")
+        put_wrapped("    ".join(parts), curses.color_pair(1) | curses.A_BOLD)
     else:
-        put_wrapped("[Enter] Done    [n] Add note    [r] Reply with note alone", curses.color_pair(1) | curses.A_BOLD)
+        parts = ["[Enter] Done", "[n] New note"]
+        if saved_notes:
+            parts.append("[e] Edit note")
+        parts.append("[r] Reply with note alone")
+        put_wrapped("    ".join(parts), curses.color_pair(1) | curses.A_BOLD)
 
-    saved_note = notes.get(current.id)
-    if saved_note:
+    note_rows: list[tuple[int, int]] = []
+    if saved_notes:
         body.append((2, []))
-        put_wrapped(f"Note: {saved_note}", curses.A_DIM)
+        if len(saved_notes) == 1 and note_pick_idx is None:
+            put_wrapped(f"Note: {saved_notes[0]}", curses.A_DIM)
+        else:
+            put_wrapped("Notes:", curses.A_DIM)
+            for idx, entry in enumerate(saved_notes):
+                start_row = len(body)
+                if note_pick_idx is not None:
+                    is_picked = idx == note_pick_idx
+                    prefix = "▸ " if is_picked else "  "
+                    attr = curses.A_REVERSE | curses.A_BOLD if is_picked else curses.A_NORMAL
+                    put_wrapped(f"{prefix}{idx + 1}. {entry}", attr)
+                else:
+                    put_wrapped(f"{idx + 1}. {entry}", curses.A_DIM)
+                note_rows.append((start_row, len(body) - 1))
 
-    saved_images = images.get(current.id)
     if saved_images:
         body.append((2, []))
         put_wrapped("Images: " + ", ".join(Path(p).name for p in saved_images), curses.A_DIM)
 
     avail = max(0, max_body_y - body_start)
     shown_scroll = min(scroll, max(0, len(body) - avail))
+    if note_pick_idx is not None and 0 <= note_pick_idx < len(note_rows) and avail > 0:
+        note_start, note_end = note_rows[note_pick_idx]
+        if note_end >= shown_scroll + avail:
+            shown_scroll = max(0, note_end - avail + 1)
+        if note_start < shown_scroll:
+            shown_scroll = note_start
     # Lines are written with addstr from a moved cursor, not sliced with
     # addnstr: a segment longer than the line (kept whole upstream) then wraps
     # at the screen edge the way terminal text does, so the terminal holds it
@@ -833,14 +864,19 @@ def _draw_tui(
         except curses.error:
             row += 1
 
-    if current.options is not None:
-        footer = " 1-9: pick · n: note · ^V: img · r: reply alone · d: dismiss · c: copy · a: all · q: close "
-    elif current.text_answer:
-        footer = " Enter/n: reply · ^V: paste img · d: dismiss · c: copy · a: all · q/Esc: close "
+    if note_pick_idx is not None:
+        limit = min(len(saved_notes), 9)
+        footer = f" Edit note: 1-{limit} or ↑/↓ + Enter · d: delete · Esc: cancel "
     else:
-        footer = " Enter: done · n: note · ^V: img · r: reply alone · d: dismiss · c: copy · a: all · q: close "
-    if md_rendered:
-        footer = footer.replace("close", "PgUp/PgDn: scroll · close", 1)
+        edit_hint = " · e: edit" if saved_notes else ""
+        if current.options is not None:
+            footer = f" 1-9: pick · n: note{edit_hint} · ^V: img · r: reply alone · d: dismiss · c: copy · a: all · q: close "
+        elif current.text_answer:
+            footer = f" Enter: reply · n: note{edit_hint} · ^V: img · d: dismiss · c: copy · a: all · q/Esc: close "
+        else:
+            footer = f" Enter: done · n: note{edit_hint} · ^V: img · r: reply alone · d: dismiss · c: copy · a: all · q: close "
+        if md_rendered:
+            footer = footer.replace("close", "PgUp/PgDn: scroll · close", 1)
 
     try:
         stdscr.addnstr(height - 2, 0, "─" * (width - 1), width - 1, curses.A_DIM)
@@ -871,13 +907,15 @@ def _answer(
     *,
     choice: str | None = None,
     note: str | None = None,
+    notes: Sequence[str] = (),
     note_alone: bool = False,
     images: tuple[str, ...] = (),
 ) -> tuple[store.WaitingItem, str, str]:
     """`store.answer_item`, saying so while an answer is on its way to an agent (a relay, or a wake of
     the idle agent), then dropping the keys typed meanwhile, which would otherwise answer whichever
     item is selected next."""
-    sending_to = item.route.agent if item.route is not None and choice is not None and note is None and not images else None
+    has_notes = note is not None or bool(notes)
+    sending_to = item.route.agent if item.route is not None and choice is not None and not has_notes and not images else None
     if sending_to is None and item.route is None and store.idle_wake_kind(item.pane_id) is not None:
         sending_to = "your agent"
     if sending_to is not None:
@@ -886,7 +924,7 @@ def _answer(
             stdscr.addnstr(height - 1, 0, f" Sending to {sending_to}…".ljust(width - 1), width - 1, curses.A_DIM)
             stdscr.refresh()
     try:
-        return store.answer_item(item.id, choice=choice, note=note, note_alone=note_alone, images=images)
+        return store.answer_item(item.id, choice=choice, note=note, notes=notes, note_alone=note_alone, images=images)
     finally:
         with contextlib.suppress(curses.error):
             curses.flushinp()
@@ -914,17 +952,19 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
     show_all = initial_all or (pane_id is None and conv_id is None)
     selected = 0
     saved = store.load_drafts()
-    notes: dict[str, str] = {item_id: draft_note for item_id, (draft_note, _paths) in saved.items() if draft_note is not None}
-    images: dict[str, list[str]] = {item_id: list(paths) for item_id, (_note, paths) in saved.items() if paths}
+    notes: dict[str, list[str]] = {
+        item_id: list(draft_notes) for item_id, (draft_notes, _paths) in saved.items() if draft_notes
+    }
+    images: dict[str, list[str]] = {item_id: list(paths) for item_id, (_notes, paths) in saved.items() if paths}
     flash = ""
     had_items = False
     scroll = 0
     scroll_id: str | None = None
 
-    def draft_snapshot() -> dict[str, tuple[str | None, tuple[str, ...]]]:
+    def draft_snapshot() -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
         # Unsent notes/images by item id: what closing the popup must not lose.
         return {
-            item_id: (notes.get(item_id), tuple(images.get(item_id, ())))
+            item_id: (tuple(notes.get(item_id, ())), tuple(images.get(item_id, ())))
             for item_id in notes.keys() | images.keys()
             if notes.get(item_id) or images.get(item_id)
         }
@@ -953,8 +993,8 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         if current_drafts != saved_drafts:
             for draft_id in saved_drafts.keys() | current_drafts.keys():
                 if saved_drafts.get(draft_id) != current_drafts.get(draft_id):
-                    draft_note, draft_images = current_drafts.get(draft_id, (None, ()))
-                    store.save_draft(draft_id, draft_note, draft_images)
+                    draft_notes, draft_images = current_drafts.get(draft_id, ((), ()))
+                    store.save_draft(draft_id, draft_notes, draft_images)
             saved_drafts = current_drafts
         if items and items[selected].id != scroll_id:
             scroll = 0
@@ -1043,49 +1083,137 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             continue
 
         if key == ord("n"):
-            label = "Answer" if current.text_answer else "Note"
+            existing_notes = notes.get(current.id, [])
+            label = "New note" if existing_notes else "Note"
             item_images = list(images.get(current.id, ()))
-            entered = _prompt_line(stdscr, label, notes.get(current.id, ""), attached_images=item_images)
+            prev_img_count = len(item_images)
+            entered = _prompt_line(stdscr, label, "", attached_images=item_images)
             if entered is None:
                 continue
-            if current.text_answer:
-                if not entered and not item_images:
-                    flash = "Answer or image required."
-                    continue
-                _, _, mode = _answer(
-                    stdscr,
-                    current,
-                    note=entered or None,
-                    note_alone=True,
-                    images=tuple(item_images),
-                )
-                notes.pop(current.id, None)
-                images.pop(current.id, None)
-                flash = f"Sent reply [{current.id}] ({mode})."
+            if entered:
+                notes.setdefault(current.id, []).append(entered)
+            if item_images:
+                images[current.id] = item_images
             else:
-                if entered:
-                    notes[current.id] = entered
-                else:
+                images.pop(current.id, None)
+            if entered:
+                count = len(notes[current.id])
+                flash = f"Saved note {count} for [{current.id}]." if count > 1 else f"Saved note for [{current.id}]."
+            elif len(item_images) > prev_img_count:
+                flash = f"Attached image for [{current.id}]."
+            continue
+
+        if key == ord("e"):
+            item_notes = notes.get(current.id, [])
+            if not item_notes:
+                flash = "No notes to edit — press [n] to add one."
+                continue
+            pick_idx = 0
+            if len(item_notes) > 1:
+                picker_flash = ""
+                while item_notes:
+                    pick_idx = max(0, min(pick_idx, len(item_notes) - 1))
+                    scroll = _draw_tui(
+                        stdscr,
+                        items,
+                        selected,
+                        notes,
+                        images,
+                        show_all=show_all,
+                        pane_id=pane_id,
+                        flash=picker_flash,
+                        scroll=scroll,
+                        note_pick_idx=pick_idx,
+                    )
+                    pkey = stdscr.getch()
+                    if pkey in (-1, curses.KEY_RESIZE):
+                        continue
+                    picker_flash = ""
+                    if pkey == 27:
+                        seq = _escape_sequence(stdscr, 500, first_ms=_ESC_FIRST_MS)
+                        if seq is None:
+                            pick_idx = -1
+                            break
+                        action = _navigation_for_escape(seq)
+                        if action == "up":
+                            pick_idx = (pick_idx - 1) % len(item_notes)
+                        elif action == "down":
+                            pick_idx = (pick_idx + 1) % len(item_notes)
+                        elif action == "pgup":
+                            scroll = max(0, scroll - max(1, stdscr.getmaxyx()[0] - 8))
+                        elif action == "pgdn":
+                            scroll += max(1, stdscr.getmaxyx()[0] - 8)
+                        continue
+                    if pkey == ord("q"):
+                        pick_idx = -1
+                        break
+                    if pkey in (curses.KEY_UP, ord("k")):
+                        pick_idx = (pick_idx - 1) % len(item_notes)
+                        continue
+                    if pkey in (curses.KEY_DOWN, ord("j")):
+                        pick_idx = (pick_idx + 1) % len(item_notes)
+                        continue
+                    if pkey in (ord("\n"), ord("\r"), curses.KEY_ENTER):
+                        break
+                    if ord("1") <= pkey <= ord("9"):
+                        digit_idx = pkey - ord("1")
+                        if digit_idx < len(item_notes):
+                            pick_idx = digit_idx
+                            break
+                        continue
+                    if pkey in (ord("d"), curses.KEY_BACKSPACE, curses.KEY_DC, 127, 8):
+                        removed_num = pick_idx + 1
+                        del item_notes[pick_idx]
+                        if not item_notes:
+                            notes.pop(current.id, None)
+                            flash = f"Removed note {removed_num} for [{current.id}]."
+                            pick_idx = -1
+                            break
+                        picker_flash = f"Removed note {removed_num} ({len(item_notes)} left)."
+                        continue
+            if pick_idx < 0 or pick_idx >= len(item_notes):
+                continue
+            was_multi = len(item_notes) > 1
+            label = f"Edit note {pick_idx + 1}" if was_multi else "Edit note"
+            item_images = list(images.get(current.id, ()))
+            entered = _prompt_line(stdscr, label, item_notes[pick_idx], attached_images=item_images)
+            if entered is None:
+                continue
+            if entered:
+                item_notes[pick_idx] = entered
+                flash = (
+                    f"Updated note {pick_idx + 1} for [{current.id}]."
+                    if was_multi
+                    else f"Updated note for [{current.id}]."
+                )
+            else:
+                del item_notes[pick_idx]
+                if not item_notes:
                     notes.pop(current.id, None)
-                if item_images:
-                    images[current.id] = item_images
-                else:
-                    images.pop(current.id, None)
-                if entered or item_images:
-                    flash = f"Saved note for [{current.id}]."
+                flash = (
+                    f"Removed note {pick_idx + 1} for [{current.id}]."
+                    if was_multi
+                    else f"Removed note for [{current.id}]."
+                )
+            if item_images:
+                images[current.id] = item_images
+            else:
+                images.pop(current.id, None)
             continue
 
         if key == ord("r"):
+            item_notes = list(notes.get(current.id, ()))
             item_images = list(images.get(current.id, ()))
-            entered = notes.get(current.id)
-            if not entered and not item_images:
+            if not item_notes and not item_images:
                 entered = _prompt_line(stdscr, "Reply", "", attached_images=item_images)
                 if entered is None or (not entered and not item_images):
                     continue
+                if entered:
+                    item_notes = [entered]
             _, _, mode = _answer(
                 stdscr,
                 current,
-                note=entered or None,
+                notes=tuple(item_notes),
                 note_alone=True,
                 images=tuple(item_images),
             )
@@ -1095,15 +1223,19 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             continue
 
         if key in (ord("\n"), ord("\r"), curses.KEY_ENTER):
+            item_notes = list(notes.get(current.id, ()))
             item_images = list(images.get(current.id, ()))
             if current.text_answer:
-                entered = _prompt_line(stdscr, "Answer", notes.get(current.id, ""), attached_images=item_images)
-                if entered is None or (not entered and not item_images):
-                    continue
+                if not item_notes and not item_images:
+                    entered = _prompt_line(stdscr, "Answer", "", attached_images=item_images)
+                    if entered is None or (not entered and not item_images):
+                        continue
+                    if entered:
+                        item_notes = [entered]
                 _, _, mode = _answer(
                     stdscr,
                     current,
-                    note=entered or None,
+                    notes=tuple(item_notes),
                     note_alone=True,
                     images=tuple(item_images),
                 )
@@ -1116,7 +1248,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                     stdscr,
                     current,
                     choice=choice,
-                    note=notes.get(current.id),
+                    notes=tuple(item_notes),
                     images=tuple(item_images),
                 )
                 notes.pop(current.id, None)
@@ -1126,7 +1258,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                 _, _, mode = _answer(
                     stdscr,
                     current,
-                    note=notes.get(current.id),
+                    notes=tuple(item_notes),
                     images=tuple(item_images),
                 )
                 notes.pop(current.id, None)
@@ -1142,7 +1274,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                     stdscr,
                     current,
                     choice=choice,
-                    note=notes.get(current.id),
+                    notes=tuple(notes.get(current.id, ())),
                     images=tuple(images.get(current.id, ())),
                 )
                 notes.pop(current.id, None)
@@ -1163,7 +1295,7 @@ def main(argv: list[str] | None = None) -> int:
     ans_p = sub.add_parser("answer", help="Answer an open item.")
     ans_p.add_argument("id", help="Item id.")
     ans_p.add_argument("--choice", default=None, help="Selected option.")
-    ans_p.add_argument("--note", default=None, help="Optional note or text answer.")
+    ans_p.add_argument("--note", action="append", default=[], help="Optional note or text answer (repeatable).")
     ans_p.add_argument("--image", action="append", default=[], help="Attach an image file path (repeatable).")
     ans_p.add_argument("--reply", action="store_true", help="Send note or image alone without done.")
 
@@ -1201,7 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
             item, _msg, mode = store.answer_item(
                 args.id,
                 choice=args.choice,
-                note=args.note,
+                notes=tuple(args.note),
                 note_alone=bool(args.reply),
                 images=tuple(args.image),
             )
