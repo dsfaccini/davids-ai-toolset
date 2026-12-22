@@ -16,6 +16,7 @@ import sys
 import textwrap
 import time
 import traceback
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -213,11 +214,113 @@ _KITTY_WORD_DELETE_RE = re.compile(r"^\[(?:(?:127|8);[35](?::1)?u|119;5(?::1)?u|
 _KITTY_SHIFT_ENTER_RE = re.compile(r"^\[(?:13;2(?::1)?u|27;2;13~)$")
 
 
-def _delete_word(buf: list[str]) -> None:
-    while buf and buf[-1].isspace():
-        buf.pop()
-    while buf and not buf[-1].isspace():
-        buf.pop()
+def _char_width(ch: str) -> int:
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _str_width(text: str) -> int:
+    return sum(_char_width(ch) for ch in text)
+
+
+def _prompt_action_for_escape(seq: str | int | None) -> str | None:
+    if not isinstance(seq, str):
+        return None
+    if seq in ("\x7f", "\b", curses.KEY_BACKSPACE) or _KITTY_WORD_DELETE_RE.match(seq):
+        return "delete_word"
+    if _KITTY_SHIFT_ENTER_RE.match(seq):
+        return "newline"
+    if seq == "b":
+        return "word_left"
+    if seq == "f":
+        return "word_right"
+    ss3 = re.fullmatch(r"O([A-Z])", seq)
+    if ss3:
+        return {"D": "left", "C": "right", "H": "home", "F": "end"}.get(ss3.group(1))
+    csi = re.fullmatch(r"\[(\d*)(?:;([\d:]+))?([A-Za-z~])", seq)
+    if csi is None:
+        return None
+    params, mods, final = csi.groups()
+    if final == "~":
+        return {"1": "home", "3": "delete", "4": "end", "7": "home", "8": "end"}.get(params)
+    mod_code = mods.split(":", 1)[0] if mods else ""
+    if mod_code in ("3", "5", "9"):
+        return {"D": "word_left", "C": "word_right"}.get(final)
+    if mods:
+        return None
+    return {"D": "left", "C": "right", "H": "home", "F": "end"}.get(final)
+
+
+def _word_left(buf: list[str], cursor: int) -> int:
+    pos = cursor
+    while pos > 0 and buf[pos - 1].isspace():
+        pos -= 1
+    while pos > 0 and not buf[pos - 1].isspace():
+        pos -= 1
+    return pos
+
+
+def _word_right(buf: list[str], cursor: int) -> int:
+    pos = cursor
+    while pos < len(buf) and buf[pos].isspace():
+        pos += 1
+    while pos < len(buf) and not buf[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _delete_word(buf: list[str], cursor: int) -> int:
+    start = _word_left(buf, cursor)
+    del buf[start:cursor]
+    return start
+
+
+def _slice_prompt_line(
+    buf: list[str], cursor: int, avail: int, view_start: int
+) -> tuple[str, int, int]:
+    """Slice `buf` (rendering `\\n` as ` ↵ `) to at most `avail` display columns,
+    keeping `cursor` visible and never splitting a wide character."""
+    rendered: list[tuple[str, int]] = []
+    col_offsets: list[int] = []
+    total = 0
+    for ch in buf:
+        col_offsets.append(total)
+        text = " ↵ " if ch == "\n" else ch
+        w = 3 if ch == "\n" else _char_width(ch)
+        rendered.append((text, w))
+        total += w
+    col_offsets.append(total)
+
+    cursor_col = col_offsets[cursor]
+    cursor_w = rendered[cursor][1] if cursor < len(rendered) else 1
+    if cursor_col < view_start:
+        view_start = cursor_col
+    right_need = cursor_col + max(1, cursor_w)
+    if right_need > view_start + avail:
+        view_start = max(0, right_need - avail)
+
+    pos = 0
+    shown_parts: list[str] = []
+    shown_start = 0
+    shown_w = 0
+    started = False
+    for text, w in rendered:
+        end = pos + w
+        if not started:
+            if w == 0 or pos < view_start:
+                pos = end
+                continue
+            started = True
+            shown_start = pos
+        if shown_w + w > avail:
+            break
+        shown_parts.append(text)
+        shown_w += w
+        pos = end
+    if not started:
+        shown_start = total
+    return "".join(shown_parts), max(0, cursor_col - shown_start), view_start
 
 
 def _prompt_line(
@@ -228,6 +331,8 @@ def _prompt_line(
     attached_images: list[str] | None = None,
 ) -> str | None:
     buf = list(initial)
+    cursor = len(buf)
+    view_start = 0
     status_note = ""
     following: str | int | None = None
     curses.curs_set(1)
@@ -240,9 +345,23 @@ def _prompt_line(
             img_tag = f" [{len(attached_images)} img]" if attached_images else ""
             note_tag = f" ({status_note})" if status_note else ""
             prefix = f"{prompt}{img_tag}{note_tag}: "
-            avail = max(1, width - len(prefix) - 1)
-            shown = "".join(buf).replace("\n", " ↵ ")[-avail:]
-            stdscr.addnstr(height - 1, 0, prefix + shown, width - 1)
+            prefix_w = _str_width(prefix)
+            max_cols = max(1, width - 1)
+            if prefix_w >= max_cols:
+                shown_prefix = ""
+                for ch in prefix:
+                    if _str_width(shown_prefix) + _char_width(ch) >= max_cols:
+                        break
+                    shown_prefix += ch
+                prefix = shown_prefix
+                prefix_w = _str_width(prefix)
+            avail = max(1, max_cols - prefix_w)
+            shown, cursor_offset, view_start = _slice_prompt_line(buf, cursor, avail, view_start)
+            with contextlib.suppress(curses.error):
+                stdscr.addnstr(height - 1, 0, prefix + shown, max_cols)
+            cursor_x = max(0, min(max_cols, prefix_w + cursor_offset))
+            with contextlib.suppress(curses.error):
+                stdscr.move(height - 1, cursor_x)
             stdscr.refresh()
             ch = stdscr.get_wch() if following is None else following
             following = None
@@ -253,23 +372,59 @@ def _prompt_line(
                 if following is None:
                     return "".join(buf).strip()
                 # A line break in a burst is pasted or dictated text the terminal sent unframed, not Enter.
-                if buf and buf[-1] != " ":
-                    buf.append(" ")
+                if cursor > 0 and buf[cursor - 1] != " ":
+                    buf.insert(cursor, " ")
+                    cursor += 1
                 continue
             if ch == "\x17":
-                _delete_word(buf)
+                cursor = _delete_word(buf, cursor)
+                continue
+            if ch == "\x01" or ch == curses.KEY_HOME:
+                cursor = 0
+                continue
+            if ch == "\x05" or ch == curses.KEY_END:
+                cursor = len(buf)
+                continue
+            if ch == "\x02" or ch == curses.KEY_LEFT:
+                cursor = max(0, cursor - 1)
+                continue
+            if ch == "\x06" or ch == curses.KEY_RIGHT:
+                cursor = min(len(buf), cursor + 1)
+                continue
+            if ch == curses.KEY_DC:
+                if cursor < len(buf):
+                    del buf[cursor]
                 continue
             if ch == "\x1b":
                 seq = _escape_sequence(stdscr, -1, first_ms=_ESC_FIRST_MS)
                 if seq is None:
                     return None
-                if seq in ("\x7f", "\b", curses.KEY_BACKSPACE) or (
-                    isinstance(seq, str) and _KITTY_WORD_DELETE_RE.match(seq)
-                ):
-                    _delete_word(buf)
-                elif isinstance(seq, str) and _KITTY_SHIFT_ENTER_RE.match(seq):
-                    buf.append("\n")
-                buf.extend(_pasted_text(seq) or "")
+                action = _prompt_action_for_escape(seq)
+                if action == "delete_word":
+                    cursor = _delete_word(buf, cursor)
+                elif action == "newline":
+                    buf.insert(cursor, "\n")
+                    cursor += 1
+                elif action == "left":
+                    cursor = max(0, cursor - 1)
+                elif action == "right":
+                    cursor = min(len(buf), cursor + 1)
+                elif action == "home":
+                    cursor = 0
+                elif action == "end":
+                    cursor = len(buf)
+                elif action == "delete":
+                    if cursor < len(buf):
+                        del buf[cursor]
+                elif action == "word_left":
+                    cursor = _word_left(buf, cursor)
+                elif action == "word_right":
+                    cursor = _word_right(buf, cursor)
+                else:
+                    pasted = _pasted_text(seq) or ""
+                    if pasted:
+                        buf[cursor:cursor] = pasted
+                        cursor += len(pasted)
                 continue
             if ch == "\x16" and attached_images is not None:
                 pasted_path, msg = _paste_clipboard_image()
@@ -281,10 +436,12 @@ def _prompt_line(
                 continue
             status_note = ""
             if ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
-                if buf:
-                    buf.pop()
+                if cursor > 0:
+                    del buf[cursor - 1]
+                    cursor -= 1
             elif isinstance(ch, str) and ch.isprintable():
-                buf.append(ch)
+                buf.insert(cursor, ch)
+                cursor += 1
     finally:
         curses.curs_set(0)
         stdscr.timeout(500)

@@ -980,6 +980,133 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertEqual(len(pending), 1)
         self.assertIn(second.id, pending[0].text)
 
+    def test_slice_prompt_line_respects_wide_chars_and_cursor(self) -> None:
+        buf = list("a" * 5 + "🤫" * 6)
+        shown, cursor_off, view_start = popup._slice_prompt_line(buf, len(buf), 10, 0)
+        self.assertLessEqual(popup._str_width(shown), 10)
+        self.assertEqual(view_start, 8)
+        self.assertLessEqual(cursor_off, 10)
+        # Moving cursor to index 0 scrolls back to the start cleanly.
+        shown0, cursor_off0, view_start0 = popup._slice_prompt_line(buf, 0, 10, view_start)
+        self.assertEqual(view_start0, 0)
+        self.assertEqual(cursor_off0, 0)
+        self.assertLessEqual(popup._str_width(shown0), 10)
+        self.assertTrue(shown0.startswith("aaaaa"))
+        # Newline expands to " ↵ " (3 cols) and combining marks stay attached (0 cols).
+        shown_nl, cursor_nl, _ = popup._slice_prompt_line(list("e\u0301\nx"), 2, 10, 0)
+        self.assertEqual(shown_nl, "e\u0301 ↵ x")
+        self.assertEqual(cursor_nl, 1)
+        _, cursor_after_nl, _ = popup._slice_prompt_line(list("e\u0301\nx"), 3, 10, 0)
+        self.assertEqual(cursor_after_nl, 4)
+
+    def test_tui_prompt_cursor_arrows_and_mid_line_edits(self) -> None:
+        store.add_item(title="Edit mid-line", text_answer=True, conversation_id="conv-cursor")
+        self._run_fake_tui(
+            [ord("n"), ord("\n")],
+            wch_events=[
+                *"acdf",
+                curses.KEY_LEFT,  # before f
+                "\x1b",
+                *"[D",  # raw CSI Left -> before d
+                "\x1b",
+                *"OD",  # raw SS3 Left -> before c
+                "b",  # insert b -> abcdf
+                curses.KEY_RIGHT,  # after c
+                "\x1b",
+                *"[C",  # raw CSI Right -> after d
+                "e",  # insert e -> abcdef
+                "\x1b",
+                *"[3~",  # Delete f -> abcde
+                "\x1b",
+                *"[H",  # Home -> before a
+                curses.KEY_DC,  # Delete a -> bcde
+                "\x05",  # End -> after e
+                *" word",
+                "\x1b",
+                *"[1;3D",  # Option+Left -> before word
+                *"mid ",  # -> bcde mid word
+                "\x1b",
+                *"[1;3C",  # Option+Right -> after word
+                "!",  # -> bcde mid word!
+                "\x1b",
+                *"[200~",
+                *"?",
+                *"\x1b[201~",
+                "\x01",  # Ctrl+A -> before b
+                "a",  # -> abcde mid word!?
+                "\n",
+            ],
+        )
+        [pending] = store.drain_pending_answers(conversation_id="conv-cursor")
+        self.assertTrue(pending.text.endswith("abcde mid word!?"), pending.text)
+
+    def test_pty_prompt_wide_emoji_and_arrow_editing(self) -> None:
+        item = store.add_item(title="Emoji paste", text_answer=True, conversation_id="conv-emoji-pty")
+        # Both unbracketed text with a wide emoji crossing the right edge and bracketed wide emoji must not crash.
+        unbracketed_text = "x" * 165 + " — " + "🤫" * 10 + " tail"
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 183, 0, 0))
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        env["LC_ALL"] = "en_US.UTF-8"
+        env["LANG"] = "en_US.UTF-8"
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPTS_DIR / "popup.py")],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        captured = bytearray()
+
+        def drain(wait_s: float) -> None:
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master_fd], [], [], 0.05)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master_fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                captured.extend(chunk)
+
+        try:
+            drain(0.5)
+            os.write(master_fd, b"n")
+            drain(0.2)
+            os.write(master_fd, unbracketed_text.encode("utf-8"))
+            drain(0.4)
+            # Move left 5 chars (before " tail") with raw CSI Left and insert "ok"
+            os.write(master_fd, b"\x1b[D" * 5 + b" ok")
+            drain(0.2)
+            os.write(master_fd, b"\r")
+            drain(0.3)
+            # Edit note again, append bracketed wide emoji right at column edge
+            os.write(master_fd, b"e")
+            drain(0.2)
+            os.write(master_fd, b"\x1b[200~" + (" " + "🤫" * 20).encode("utf-8") + b"\x1b[201~")
+            drain(0.3)
+            os.write(master_fd, b"\r")
+            drain(0.3)
+            os.write(master_fd, b"\r")
+            drain(0.4)
+            rc = proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master_fd)
+
+        self.assertEqual(rc, 0, captured.decode("utf-8", errors="replace"))
+        [pending] = store.drain_pending_answers(conversation_id="conv-emoji-pty")
+        self.assertIn(item.id, pending.text)
+        self.assertTrue(pending.text.endswith("ok tail " + "🤫" * 20), pending.text)
+
     def test_tui_option_backspace_deletes_a_word_and_a_lone_esc_still_cancels_or_closes(self) -> None:
         item = store.add_item(title="Pick", options=("first", "second"), conversation_id="conv-keys")
         # Option+Backspace sends Esc then DEL: in the note it deletes "there", in the list it does nothing.
