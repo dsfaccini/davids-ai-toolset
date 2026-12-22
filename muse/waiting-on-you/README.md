@@ -17,7 +17,9 @@ The bundle carries byte-identical copies of the shared core (`store.py`, `mcp_se
 `agy_tasks.py` from `antigravity/waiting-on-you/scripts/`): a Muse install copies the
 bundle into its cache, so it cannot reach back to the checkout at runtime. The adapter
 test fails if the copies drift from the shared originals; refresh them with
-`muse plugins update waiting-on-you` after changing the core.
+`muse plugins update waiting-on-you && muse plugins approve waiting-on-you` after
+changing the core (an update changes the `woy` MCP server definition hash, so the
+server stays inactive until re-approved and each running session restarts).
 
 ## Answer
 
