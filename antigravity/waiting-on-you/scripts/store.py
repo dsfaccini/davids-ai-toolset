@@ -828,21 +828,70 @@ RELAY_TIMEOUT_SECONDS = 60
 
 
 _WAKE_RECEIVER_KINDS = frozenset({"claude", "codex", "opencode"})
+_WAKE_SETTLED_STATUSES = frozenset({"idle", "done"})
+
+
+def _herdr_pane_screen(pane_id: str) -> str | None:
+    herdr = _herdr_bin()
+    if herdr is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [herdr, "agent", "read", pane_id, "--source", "visible"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _agy_screen_idle(pane_id: str) -> bool:
+    """True when an Antigravity pane's main loop sits idle at an empty composer.
+
+    herdr reports `working` while an Antigravity background subagent runs even though the main agent is
+    idle at `>` and will not fire PreInvocation/Stop hooks until prompted. Antigravity hides `? for
+    shortcuts` both while its main turn runs (`esc to cancel`) and while the user has unsent text in
+    the composer, so requiring `? for shortcuts` below a horizontal rule (with no `esc to cancel`)
+    distinguishes an idle main loop from both an active turn and a user draft.
+    """
+    screen = _herdr_pane_screen(pane_id)
+    if not screen:
+        return False
+    tail = [line.strip() for line in screen.splitlines() if line.strip()][-10:]
+    if any(line.startswith("esc to cancel") for line in tail):
+        return False
+    for idx, line in enumerate(tail):
+        if line.startswith("? for shortcuts") and idx > 0 and tail[idx - 1].startswith("─" * 10):
+            return True
+    return False
 
 
 def idle_wake_kind(pane_id: str | None) -> str | None:
     """The kind of the pane's agent when it is idle and can be handed a prompt, else None.
 
     Pax is absent on purpose: its plugin already wakes it natively (`host.send_input` when idle), and a
-    typed prompt would lose its native image delivery. `done` agents are finished sessions, not idle ones.
+    typed prompt would lose its native image delivery. In herdr, `done` is an unfocused pane whose turn
+    finished (still live at its prompt), so both `idle` and `done` are wakeable. An Antigravity pane
+    reporting `working` is also wakeable when its visible footer shows the main loop is idle at an empty
+    composer (only background subagents running).
     """
     if pane_id is None:
         return None
     agent = _herdr_pane_agent(pane_id)
-    if agent is None or clean_text(agent.get("agent_status")) != "idle":
+    if agent is None:
         return None
     kind = clean_text(agent.get("agent"))
-    return kind if kind in _WAKE_RECEIVER_KINDS or kind in ("agy", "muse") else None
+    if kind not in _WAKE_RECEIVER_KINDS and kind not in ("agy", "muse"):
+        return None
+    status = clean_text(agent.get("agent_status"))
+    if status in _WAKE_SETTLED_STATUSES:
+        return kind
+    if kind == "agy" and status == "working" and _agy_screen_idle(pane_id):
+        return kind
+    return None
 
 
 def _run_wake(argv: list[str]) -> tuple[int | None, str]:

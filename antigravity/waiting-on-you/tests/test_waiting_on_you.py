@@ -313,15 +313,27 @@ class WaitingOnYouTest(unittest.TestCase):
         win = self._run_fake_tui([ord("j"), ord("q")])
         self.assertIn("run `make` *.log **not bold", "\n".join(win.texts))
 
-    def _wake_fakes(self, agent: dict[str, object], send_exit: int = 0, send_err: str = "") -> Path:
+    def _wake_fakes(
+        self,
+        agent: dict[str, object],
+        send_exit: int = 0,
+        send_err: str = "",
+        screen: str | None = None,
+    ) -> Path:
         fake_bin = self.tmp / "wake-bin"
         fake_bin.mkdir(exist_ok=True)
         agent_json = self.tmp / "agent.json"
         agent_json.write_text(json.dumps({"result": {"agent": agent}}), encoding="utf-8")
+        screen_file = self.tmp / "agent-screen.txt"
+        if screen is not None:
+            screen_file.write_text(screen, encoding="utf-8")
+        elif screen_file.exists():
+            screen_file.unlink()
         herdr = fake_bin / "herdr"
         herdr.write_text(
             "#!/usr/bin/env bash\n"
             'if [[ "$1 $2" == "agent get" ]]; then cat "$FAKE_AGENT_JSON"; exit 0; fi\n'
+            'if [[ "$1 $2" == "agent read" && -f "$FAKE_SCREEN_FILE" ]]; then cat "$FAKE_SCREEN_FILE"; exit 0; fi\n'
             "exit 0\n",
             encoding="utf-8",
         )
@@ -337,6 +349,7 @@ class WaitingOnYouTest(unittest.TestCase):
         sender.chmod(0o755)
         os.environ["HERDR_BIN_PATH"] = str(herdr)
         os.environ["FAKE_AGENT_JSON"] = str(agent_json)
+        os.environ["FAKE_SCREEN_FILE"] = str(screen_file)
         os.environ["FAKE_SEND_LOG"] = str(self.tmp / "send.log")
         os.environ["FAKE_SEND_EXIT"] = str(send_exit)
         os.environ["FAKE_SEND_ERR"] = send_err
@@ -354,6 +367,78 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertIn("--type", sent)
         self.assertIn("w1:p1", sent)
         self.assertIn("marked done", sent)
+
+    def test_done_agent_is_handed_the_answer(self) -> None:
+        # In herdr, `done` means an unfocused pane finished its turn and is still live at its prompt.
+        log = self._wake_fakes({"agent": "agy", "agent_status": "done", "pane_id": "w1:p1"})
+        item = store.add_item(title="Approve deploy", conversation_id="conv-done-agy")
+        _target, _message, mode = store.answer_item(item.id)
+        self.assertEqual(mode, "sent")
+        self.assertEqual(store.drain_pending_answers(conversation_id="conv-done-agy"), [])
+        self.assertIn("--type", log.read_text(encoding="utf-8"))
+
+        log.unlink()
+        self._wake_fakes({"agent": "codex", "agent_status": "done", "pane_id": "w1:p1"})
+        item2 = store.add_item(title="Approve PR", conversation_id="conv-done-codex")
+        _target, _message, mode2 = store.answer_item(item2.id)
+        self.assertEqual(mode2, "sent")
+        self.assertNotIn("--type", log.read_text(encoding="utf-8"))
+
+    def test_working_agy_with_idle_composer_is_handed_the_answer(self) -> None:
+        # Background subagents make herdr report `working` on Antigravity while the main loop sits idle at `>`.
+        screen = (
+            "Waiting quietly on subagent.\n"
+            + "─" * 40
+            + "\n>\n"
+            + "─" * 40
+            + "\n  ● Agent(self: Reviewer) · Gemini Neon  Running command · 2m10s\n"
+            + "─" * 40
+            + "\n? for shortcuts                          auto · Gemini Neon · high · 1 subagent · /agents\n"
+            + "  📁 ~/project  |  🤖 Gemini Neon (High)\n"
+        )
+        log = self._wake_fakes({"agent": "agy", "agent_status": "working", "pane_id": "w1:p1"}, screen=screen)
+        item = store.add_item(title="Approve teardown", conversation_id="conv-sub-idle")
+        _target, _message, mode = store.answer_item(item.id)
+        self.assertEqual(mode, "sent")
+        self.assertEqual(store.drain_pending_answers(conversation_id="conv-sub-idle"), [])
+        self.assertIn("--type", log.read_text(encoding="utf-8"))
+
+    def test_working_agy_with_active_turn_or_draft_keeps_the_queue(self) -> None:
+        active_screen = (
+            "⣽ Reading file...\n"
+            + "─" * 40
+            + "\n>\n"
+            + "─" * 40
+            + "\nesc to cancel                            auto · Gemini Neon · high\n"
+            + "  📁 ~/project  |  🤖 Gemini Neon (High)\n"
+        )
+        log = self._wake_fakes({"agent": "agy", "agent_status": "working", "pane_id": "w1:p1"}, screen=active_screen)
+        item = store.add_item(title="Active turn", conversation_id="conv-sub-busy")
+        _target, _message, mode = store.answer_item(item.id)
+        self.assertEqual(mode, "queued")
+        self.assertFalse(log.exists())
+
+        draft_screen = (
+            "─" * 40
+            + "\n> half-typed user message\n"
+            + "─" * 40
+            + "\n  ● Agent(self: Reviewer) · Gemini Neon  Running command\n"
+            + "─" * 40
+            + "\n                                         auto · Gemini Neon · high · 1 subagent\n"
+            + "  📁 ~/project  |  🤖 Gemini Neon (High)\n"
+        )
+        log2 = self._wake_fakes({"agent": "agy", "agent_status": "working", "pane_id": "w1:p1"}, screen=draft_screen)
+        item2 = store.add_item(title="User draft", conversation_id="conv-sub-draft")
+        _target, _message, mode2 = store.answer_item(item2.id)
+        self.assertEqual(mode2, "queued")
+        self.assertFalse(log2.exists())
+
+        prose_screen = "? for shortcuts mentioned in prose\n" + "─" * 40 + "\n>\n"
+        log3 = self._wake_fakes({"agent": "agy", "agent_status": "working", "pane_id": "w1:p1"}, screen=prose_screen)
+        item3 = store.add_item(title="Prose hint", conversation_id="conv-sub-prose")
+        _target, _message, mode3 = store.answer_item(item3.id)
+        self.assertEqual(mode3, "queued")
+        self.assertFalse(log3.exists())
 
     def test_idle_codex_is_sent_to_without_typing(self) -> None:
         log = self._wake_fakes({"agent": "codex", "agent_status": "idle", "pane_id": "w1:p1"})

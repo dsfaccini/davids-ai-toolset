@@ -51,6 +51,7 @@ const engine = (
     drops = () => false,
     relays = () => exited(0),
     saves = () => exited(0),
+    herdrSyncs = () => exited(0),
   }: {
     stored?: Map<string, unknown>
     sessionId?: string
@@ -60,10 +61,13 @@ const engine = (
     relays?: (advance: (ms: number) => void) => RelayOutcome
     // Stands in for the python3 save of an over-long note, as relays does for woy-relay.
     saves?: (advance: (ms: number) => void) => RelayOutcome
+    // Stands in for the sh call that syncs the waiting_on_you token to herdr.
+    herdrSyncs?: (count: number) => RelayOutcome
   } = {},
 ) => {
   const submitted: string[] = []
   const commands: (readonly string[])[] = []
+  const herdrCounts: number[] = []
   const contexts: (readonly string[])[] = []
   const opened: string[] = []
   const closed: string[] = []
@@ -107,6 +111,11 @@ const engine = (
   let now = CLOCK_START
   on('clock.now', () => ({ value: now }))
   on('process.run', (_, e) => {
+    if (e.argv[0] === 'sh' && e.argv[3] === 'waiting-on-you-herdr') {
+      const count = Number(e.argv[4] ?? NaN)
+      herdrCounts.push(count)
+      return herdrSyncs(count)
+    }
     commands.push(e.argv)
 
     const run = e.argv[0] === 'python3' ? saves : relays
@@ -115,7 +124,7 @@ const engine = (
     })
   })
 
-  return { submitted, contexts, opened, closed, openArgs, stored, commands }
+  return { submitted, contexts, opened, closed, openArgs, stored, commands, herdrCounts }
 }
 
 // The stubbed clock's first reading, and that time as the pane writes it: local, to the minute.
@@ -944,4 +953,57 @@ test("an answer's own prompt carries the relays and dismissals made since the la
   expect(submitted).toEqual([
     'The user picked "yes" on the "Waiting on you" pane: next02 [next02]\nwaiting-on-you: the user picked "yes" on the item "sent02" [sent02]; woy-relay delivered it to gates-mgr.',
   ])
+})
+
+test('herdr waiting_on_you token syncs on start, add, answer, dismiss, resolve, and watch clear', async ($, on) => {
+  const { herdrCounts } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_hdr001', title: 'First' })
+  await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_hdr002',
+    title: 'Second',
+    watch: 'bhdr1',
+    dismissOn: [0],
+  })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_hdr003', title: 'Third' })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_hdr004', title: 'Fourth' })
+
+  await $.tool.call({ tool: 'mcp__waiting-on-you__resolve', id: 'hdr004' })
+  await taskNotice($, shellEnd('bhdr1', 'completed (exit code 0)'))
+
+  const pane = await mountPane($)
+  await pane.press({ key: 'hdr001' })
+  await pane.press({ key: 'dismiss-hdr003' })
+  await pane.press({ key: 'dismiss-yes-hdr003' })
+  await pane.unmount()
+
+  expect(herdrCounts).toEqual([0, 1, 2, 3, 4, 3, 2, 1, 0])
+})
+
+test('restoring open items on session start syncs the herdr token and ignores sync failures', async ($, on) => {
+  const stored = new Map<string, unknown>([
+    [
+      'items:session-1',
+      {
+        savedAt: 9_999_000_000,
+        items: [
+          { id: 'rst001', title: 'One' },
+          { id: 'rst002', title: 'Two' },
+        ],
+      },
+    ],
+  ])
+  const { submitted, herdrCounts } = engine(on, {
+    stored,
+    herdrSyncs: () => ({ deny: 'sh: not allowed' }),
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__resolve', id: 'rst001' })
+  const pane = await mountPane($)
+  await pane.press({ key: 'rst002' })
+  await pane.unmount()
+
+  expect(herdrCounts).toEqual([2, 1, 0])
+  expect(submitted).toEqual(['The user marked done on the "Waiting on you" pane: Two [rst002]'])
 })

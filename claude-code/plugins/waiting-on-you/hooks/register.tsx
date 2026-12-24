@@ -359,25 +359,55 @@ const fromMessages = (messages: readonly SessionMessage[]): WaitingItem[] => {
   return [...open.values()]
 }
 
+// Syncs the open item count to herdr (`waiting_on_you` pane token) so the pane,
+// its tab, and its workspace show the peach indicator dot and count. Runs via
+// `sh -c` so the child reads HERDR_PANE_ID / HERDR_BIN_PATH / PATH directly and
+// exits 0 cleanly when running outside herdr or when herdr is absent.
+const HERDR_SYNC_TIMEOUT_MS = 2_000
+const HERDR_SYNC_SCRIPT = [
+  'if [ "${WAITING_ON_YOU_SKIP_HERDR:-}" = 1 ] || [ -z "${HERDR_PANE_ID:-}" ]; then exit 0; fi',
+  'h="${HERDR_BIN_PATH:-}"',
+  'if [ -z "$h" ] || [ ! -f "$h" ]; then h=$(command -v herdr 2>/dev/null || true); fi',
+  '[ -n "$h" ] || exit 0',
+  'if [ "$1" -gt 0 ]; then',
+  '  exec "$h" pane report-metadata "$HERDR_PANE_ID" --source waiting-on-you --token "waiting_on_you=$1"',
+  'else',
+  '  exec "$h" pane report-metadata "$HERDR_PANE_ID" --source waiting-on-you --clear-token waiting_on_you',
+  'fi',
+].join('\n')
+
+const syncHerdr = async ($: EngineInterface, openCount: number): Promise<void> => {
+  try {
+    await $.process.run(['sh', '-c', HERDR_SYNC_SCRIPT, 'waiting-on-you-herdr', String(openCount)], {
+      timeoutMs: HERDR_SYNC_TIMEOUT_MS,
+    })
+  } catch {
+    // Metadata sync is best-effort; never fail a tool call or UI press.
+  }
+}
+
 // Takes an item off the pane, and closes the pane when it held the last one.
 // False when the item was gone already, as on a second press before the redraw.
 const take = async ($: EngineInterface, id: string): Promise<boolean> => {
   let isTaken = false
-  let isEmptied = false
+  let remainingCount = 0
   await update(
     $,
     items,
     all => {
       const left = all.filter(one => one.id !== id)
       isTaken = left.length < all.length
-      isEmptied = isTaken && left.length === 0
+      remainingCount = left.length
       return left
     },
     { lasts: 'transcript' },
   )
   await setDraft($, id, '')
-  if (isEmptied) {
-    await $.ui.close({ id: PANE })
+  if (isTaken) {
+    await syncHerdr($, remainingCount)
+    if (remainingCount === 0) {
+      await $.ui.close({ id: PANE })
+    }
   }
 
   return isTaken
@@ -573,9 +603,10 @@ export const register: Register = on => {
         }),
       ),
     )
-    if ((await read($, items)).length > 0) {
+    if (openItems.length > 0) {
       void $.ui.open(openFull)
     }
+    await syncHerdr($, openItems.length)
     await $.tool.register({
       name: 'add',
       isDeferred: false,
@@ -686,6 +717,8 @@ export const register: Register = on => {
       }
       if (settle(await read($, items), ends).notes.length > 0) {
         let isEmptied = false
+        let remainingCount = 0
+        let countChanged = false
         await update(
           $,
           items,
@@ -693,10 +726,15 @@ export const register: Register = on => {
             const settled = settle(all, ends)
             notes.splice(asides.length, Infinity, ...settled.notes)
             isEmptied = all.length > 0 && settled.left.length === 0
+            remainingCount = settled.left.length
+            countChanged = settled.left.length !== all.length
             return settled.left
           },
           { lasts: 'transcript' },
         )
+        if (countChanged) {
+          await syncHerdr($, remainingCount)
+        }
         if (isEmptied) {
           await $.ui.close({ id: PANE })
         }
@@ -732,7 +770,18 @@ export const register: Register = on => {
       return { deny: `task ${item.watch} already ${describeEnd(ended)}; add the item without watch if the user still needs to act` }
     }
     const createdAt = await $.clock.now()
-    await update($, items, list => [...list, { ...item, createdAt }], { lasts: 'transcript' })
+    let openCount = 0
+    await update(
+      $,
+      items,
+      list => {
+        const nextList = [...list, { ...item, createdAt }]
+        openCount = nextList.length
+        return nextList
+      },
+      { lasts: 'transcript' },
+    )
+    await syncHerdr($, openCount)
     void $.ui.open(openFull)
 
     return {
@@ -746,8 +795,19 @@ export const register: Register = on => {
     if (!list.some(item => item.id === id)) {
       return { deny: `no item ${id ?? ''} on the pane` }
     }
-    await update($, items, all => all.filter(item => item.id !== id), { lasts: 'transcript' })
-    if (list.length === 1) {
+    let remainingCount = 0
+    await update(
+      $,
+      items,
+      all => {
+        const left = all.filter(item => item.id !== id)
+        remainingCount = left.length
+        return left
+      },
+      { lasts: 'transcript' },
+    )
+    await syncHerdr($, remainingCount)
+    if (remainingCount === 0) {
       await $.ui.close({ id: PANE })
     }
 

@@ -13,7 +13,7 @@ Because `agy` CLI has no native TUI side-pane mod API, this plugin combines:
 - **`/statusline` script** (`scripts/statusline.py`) showing `<N> waiting on you · <title> · prefix+y` beneath the built-in status bar.
 - **Herdr pane TUI & CLI** (`scripts/popup.py`) to inspect and answer open items across the originating pane or all panes, syncing the `waiting_on_you` pane token to herdr so panes/tabs/workspaces show the peach indicator dot.
 
-An answer to a busy agent arrives at its next `PreInvocation` or `Stop` hook. An idle agent is handed the answer straight away through `herdr-send` — typed, after its dialog/focus/empty-box checks, since Antigravity has no receiver — so it starts a turn with your answer instead of sleeping until your next prompt. A send that refuses or cannot be confirmed queues the answer as before, with the reason attached.
+An answer to a busy agent arrives at its next `PreInvocation` or `Stop` hook. A settled agent (`idle` or `done` in herdr, or an Antigravity pane reporting `working` only because background subagents are running while the main composer is idle and empty) is handed the answer straight away through `herdr-send` — typed, after its dialog/focus/empty-box checks, since Antigravity has no receiver — so it starts a turn with your answer instead of sleeping until your next prompt. A send that refuses or cannot be confirmed queues the answer as before, with the reason attached.
 
 ## Install
 
