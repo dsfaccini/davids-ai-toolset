@@ -15,6 +15,7 @@ import store  # noqa: E402
 
 # How far before a watch was added a task-end message may have been written and still be read here.
 _TASK_END_LOOKBACK_SECONDS = 60.0
+_WOY_SERVER_RE = re.compile(r"waiting[-_]on[-_]you")
 _TOOL_SUFFIX_RE = re.compile(r"(?:^|[/:._-])(add|resolve|list)$")
 
 
@@ -28,11 +29,27 @@ def _tool_call_name_and_key(payload: dict[str, object]) -> tuple[str, str] | Non
         raw_args = payload.get("tool_input")
     if raw_name is None:
         return None
-    match = _TOOL_SUFFIX_RE.search(raw_name)
-    if match is None:
-        return None
-    tool = match.group(1)
     args = raw_args if isinstance(raw_args, dict) else {}
+    if raw_name == "call_mcp_tool":
+        server_name = store.clean_text(args.get("ServerName"))
+        if server_name is None or _WOY_SERVER_RE.search(server_name) is None:
+            return None
+        tool = store.clean_text(args.get("ToolName"))
+        if tool not in ("add", "resolve", "list"):
+            return None
+        nested = args.get("Arguments")
+        if isinstance(nested, str):
+            try:
+                parsed: object = json.loads(nested)
+            except ValueError:
+                parsed = {}
+            nested = parsed if isinstance(parsed, dict) else {}
+        args = nested if isinstance(nested, dict) else {}
+    else:
+        match = _TOOL_SUFFIX_RE.search(raw_name)
+        if match is None:
+            return None
+        tool = match.group(1)
     if tool == "add":
         return (tool, store.clean_text(args.get("title")) or "")
     if tool == "resolve":
@@ -44,26 +61,32 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
     event = store.clean_text(payload.get("hookEventName")) or ""
     conversation_id = store.clean_text(payload.get("conversationId"))
     cwd = store.clean_text(payload.get("cwd"))
+
+    if event == "PreToolUse":
+        call_info = _tool_call_name_and_key(payload)
+        if call_info is None:
+            return {"decision": "allow"}
+        pane_id = store.resolve_pane_for_conversation(
+            conversation_id,
+            env_pane=os.environ.get("HERDR_PANE_ID"),
+        )
+        if pane_id is not None:
+            store.record_pane_session(pane_id, conversation_id, cwd)
+        if conversation_id is not None:
+            tool, match_key = call_info
+            store.record_pending_tool_call(
+                tool,
+                match_key,
+                conversation_id=conversation_id,
+                pane_id=pane_id,
+                cwd=cwd,
+            )
+        return {"decision": "allow"}
+
     pane_id = store.resolve_pane_for_conversation(
         conversation_id,
         env_pane=os.environ.get("HERDR_PANE_ID"),
     )
-
-    if event == "PreToolUse":
-        if pane_id is not None:
-            store.record_pane_session(pane_id, conversation_id, cwd)
-        if conversation_id is not None:
-            call_info = _tool_call_name_and_key(payload)
-            if call_info is not None:
-                tool, match_key = call_info
-                store.record_pending_tool_call(
-                    tool,
-                    match_key,
-                    conversation_id=conversation_id,
-                    pane_id=pane_id,
-                    cwd=cwd,
-                )
-        return {"decision": "allow"}
 
     if event == "SessionStart":
         if pane_id is not None:

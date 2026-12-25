@@ -17,7 +17,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": ".*waiting[-_]on[-_]you.*",
+        "matcher": "(.*waiting[-_]on[-_]you.*|call_mcp_tool)",
         "hooks": [
           {
             "type": "command",

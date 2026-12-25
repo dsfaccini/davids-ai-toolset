@@ -2164,6 +2164,77 @@ class WaitingOnYouTest(unittest.TestCase):
             # And opening the popup on w12:p1F must still identify conv-server, not conv-mgr.
             self.assertEqual(store._herdr_pane_conversation_id("w12:p1F"), "conv-server")
 
+    def test_lazy_call_mcp_tool_pre_tool_use_binds_shared_server_and_ignores_other_servers(self) -> None:
+        store.record_pane_session("w12:p1F", "conv-server", "/tmp/server")
+        os.environ["HERDR_PANE_ID"] = "w3T:p8"
+        statusline.render_statusline({"conversation_id": "conv-mgr", "cwd": "/tmp/mgr"})
+
+        # Simulate shared agy server environment inherited from w12:p1F.
+        os.environ["HERDR_PANE_ID"] = "w12:p1F"
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "conv-server"
+
+        # Non-woy call_mcp_tool calls must be ignored without writing pendingToolCalls.
+        other_pre = hook.handle_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-mgr",
+                "cwd": "/tmp/mgr",
+                "toolCall": {
+                    "id": "call_other",
+                    "name": "call_mcp_tool",
+                    "args": {"ServerName": "twitter", "ToolName": "get_stats", "Arguments": {}},
+                },
+            }
+        )
+        self.assertEqual(other_pre, {"decision": "allow"})
+        self.assertIsNone(store.pop_pending_tool_call("list", ""))
+
+        # Antigravity lazy MCP wrapper shape: call_mcp_tool with ServerName/ToolName/Arguments.
+        add_pre = hook.handle_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-mgr",
+                "cwd": "/tmp/mgr",
+                "toolCall": {
+                    "id": "call_add",
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "waiting-on-you_woy",
+                        "ToolName": "add",
+                        "Arguments": {"title": "Approve staging DNS"},
+                    },
+                },
+            }
+        )
+        self.assertEqual(add_pre, {"decision": "allow"})
+        added = mcp_server.handle_tool_call("add", {"title": "Approve staging DNS"})
+        self.assertNotIn("isError", added)
+
+        [item] = store.list_items(all_panes=True)
+        self.assertEqual(item.pane_id, "w3T:p8")
+        self.assertEqual(item.conversation_id, "conv-mgr")
+        self.assertEqual(item.cwd, "/tmp/mgr")
+
+        # Verify resolve works with call_mcp_tool too.
+        hook.handle_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-mgr",
+                "cwd": "/tmp/mgr",
+                "toolCall": {
+                    "id": "call_resolve",
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "waiting-on-you_woy",
+                        "ToolName": "resolve",
+                        "Arguments": {"id": item.id},
+                    },
+                },
+            }
+        )
+        self.assertNotIn("isError", mcp_server.handle_tool_call("resolve", {"id": item.id}))
+        self.assertEqual(store.list_items(all_panes=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()
