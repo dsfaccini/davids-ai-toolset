@@ -184,22 +184,52 @@ def _escape_sequence(
     return seq
 
 
+_SGR_MOUSE_RE = re.compile(r"^\[<(\d+);(\d+);(\d+)([Mm])$")
+
+
+def _mouse_event_for_escape(seq: str | int | None) -> tuple[str, int, int] | None:
+    """Parse an SGR 1006 mouse sequence (after leading Esc) into (kind, col, row) with 0-based coordinates.
+    Returns None when seq is not an SGR mouse sequence."""
+    if not isinstance(seq, str):
+        return None
+    match = _SGR_MOUSE_RE.fullmatch(seq)
+    if match is None:
+        return None
+    pb, px, py, final = int(match.group(1)), int(match.group(2)), int(match.group(3)), match.group(4)
+    col = max(0, px - 1)
+    row = max(0, py - 1)
+    if final == "M":
+        if pb & 64:
+            btn = pb & 3
+            if btn == 0:
+                return ("wheel_up", col, row)
+            if btn == 1:
+                return ("wheel_down", col, row)
+            return ("ignore", col, row)
+        if (pb & 32) == 0 and (pb & 3) == 0 and (pb & 16) == 0:
+            return ("click", col, row)
+    return ("ignore", col, row)
+
+
 def _navigation_for_escape(seq: str | int | None) -> str | None:
-    """The list action an escape sequence names: "up"/"down" for an arrow (CSI or SS3, with or without modifiers),
-    "pgup"/"pgdn" for PageUp/PageDown, None for any other sequence. Keypad translation turns only the sequences
-    in this TERM's terminfo into KEY_* codes (SS3 arrows under xterm-256color); a terminal or herdr sending the
-    normal-mode CSI forms reaches the TUI as raw sequences instead, and must still navigate."""
+    """The list/body action an escape sequence names: "up"/"down" for plain arrows (CSI or SS3),
+    "scroll_up"/"scroll_down" for Shift+Up/Down, "pgup"/"pgdn" for PageUp/PageDown, None otherwise.
+    Keypad translation turns only the sequences in this TERM's terminfo into KEY_* codes (SS3 arrows
+    under xterm-256color); normal-mode CSI forms reach the TUI as raw sequences instead."""
     if not isinstance(seq, str):
         return None
     ss3 = re.fullmatch(r"O([A-D])", seq)
     if ss3:
         return {"A": "up", "B": "down"}.get(ss3.group(1))
-    csi = re.fullmatch(r"\[(\d*)(?:;[\d:]+)?([A-Za-z~])", seq)
+    csi = re.fullmatch(r"\[(\d*)(?:;([\d:]+))?([A-Za-z~])", seq)
     if csi is None:
         return None
-    params, final = csi.groups()
+    params, mods, final = csi.groups()
     if final == "~":
         return {"5": "pgup", "6": "pgdn"}.get(params)
+    mod_code = mods.split(":", 1)[0] if mods else ""
+    if mod_code == "2":
+        return {"A": "scroll_up", "B": "scroll_down"}.get(final)
     return {"A": "up", "B": "down"}.get(final)
 
 
@@ -460,6 +490,11 @@ def _confirm(stdscr: curses.window, question: str) -> bool:
             key = stdscr.getch()
             if key in (-1, curses.KEY_RESIZE):
                 continue
+            if key == 27:
+                seq = _escape_sequence(stdscr, -1, first_ms=_BURST_MS)
+                if _mouse_event_for_escape(seq) is not None:
+                    continue
+                return False
             return key in (ord("y"), ord("Y"))
     finally:
         stdscr.timeout(500)
@@ -806,6 +841,29 @@ def _md_lines(text: str, width: int) -> list[list[tuple[str, int]]]:
     return out
 
 
+def _body_entry_rows(indent: int, segments: list[tuple[str, int]], width: int) -> int:
+    """Exact terminal rows an entry consumes when written from column `indent` on a `width`-column screen."""
+    if width <= 0:
+        return 1
+    rows = 0
+    col = indent
+    wrote = False
+    for seg_text, _attr in segments:
+        for ch in seg_text:
+            wrote = True
+            w = _char_width(ch)
+            if w > 0 and col + w > width:
+                rows += 1
+                col = 0
+            col += w
+            if col >= width:
+                rows += 1
+                col = 0
+    if not wrote:
+        return 1
+    return rows + (1 if col > 0 else 0)
+
+
 def _draw_tui(
     stdscr: curses.window,
     items: list[store.WaitingItem],
@@ -819,6 +877,7 @@ def _draw_tui(
     scroll: int = 0,
     note_pick_idx: int | None = None,
     link_spans_out: list[tuple[int, int, str, str, int]] | None = None,
+    layout_out: dict[str, int] | None = None,
 ) -> int:
     stdscr.erase()
     height, width = stdscr.getmaxyx()
@@ -848,7 +907,8 @@ def _draw_tui(
 
     selected = max(0, min(selected, len(items) - 1))
     list_rows = min(len(items), max(3, (height - 5) // 3))
-    y = 2
+    list_start_y = 2
+    y = list_start_y
     scroll_start = max(0, selected - list_rows + 1)
     for idx in range(scroll_start, min(len(items), scroll_start + list_rows)):
         item = items[idx]
@@ -872,10 +932,8 @@ def _draw_tui(
             pass
         y += 1
 
-    try:
-        stdscr.addnstr(y, 0, "─" * (width - 1), width - 1, curses.A_DIM)
-    except curses.error:
-        pass
+    list_end_y = y
+    divider_y = y
     y += 1
 
     current = items[selected]
@@ -966,13 +1024,28 @@ def _draw_tui(
         put_wrapped("Images: " + ", ".join(Path(p).name for p in saved_images), curses.A_DIM)
 
     avail = max(0, max_body_y - body_start)
-    shown_scroll = min(scroll, max(0, len(body) - avail))
+    row_heights = [_body_entry_rows(indent, segs, width) for indent, segs in body]
+    max_scroll = 0
+    if avail > 0 and body:
+        used = 0
+        tail_start = len(body)
+        for idx in range(len(body) - 1, -1, -1):
+            entry_h = row_heights[idx]
+            if used + entry_h > avail and tail_start < len(body):
+                break
+            used += entry_h
+            tail_start = idx
+            if used >= avail:
+                break
+        max_scroll = tail_start
+    shown_scroll = max(0, min(scroll, max_scroll))
     if note_pick_idx is not None and 0 <= note_pick_idx < len(note_rows) and avail > 0:
         note_start, note_end = note_rows[note_pick_idx]
-        if note_end >= shown_scroll + avail:
-            shown_scroll = max(0, note_end - avail + 1)
         if note_start < shown_scroll:
             shown_scroll = note_start
+        while shown_scroll < note_start and sum(row_heights[shown_scroll:note_end + 1]) > avail:
+            shown_scroll += 1
+
     # Lines are written with addstr from a moved cursor, not sliced with
     # addnstr: a segment longer than the line (kept whole upstream) then wraps
     # at the screen edge the way terminal text does, so the terminal holds it
@@ -981,22 +1054,44 @@ def _draw_tui(
     # OSC 8 pass after the refresh below.
     link_spans: list[tuple[int, int, str, str, int]] = []
     row = body_start
-    for indent, segments in body[shown_scroll:shown_scroll + avail]:
+    visible_end = shown_scroll
+    for idx in range(shown_scroll, len(body)):
+        if row >= max_body_y:
+            break
+        indent, segments = body[idx]
+        entry_h = row_heights[idx]
+        if row > body_start and row + entry_h > max_body_y:
+            break
+        visible_end = idx + 1
         cur_row, cur_col = row, indent
         label_start: int | None = None
         label_end = 0
         label_attr = 0
         label_parts: list[str] = []
+        max_cells = max(0, (max_body_y - row) * width - indent)
+        written_cells = 0
         try:
             stdscr.move(row, indent)
             for seg_text, seg_attr in segments:
                 if not seg_text:
                     continue
+                if entry_h > max_body_y - row:
+                    clipped = ""
+                    for ch in seg_text:
+                        w = _char_width(ch)
+                        if written_cells + w > max_cells:
+                            break
+                        clipped += ch
+                        written_cells += w
+                    if not clipped:
+                        break
+                    seg_text = clipped
                 seg_start = cur_row * width + cur_col
                 for span_start, span_end, url in _find_links(seg_text):
-                    link_spans.append(
-                        (seg_start + span_start, seg_start + span_end, url, seg_text[span_start:span_end], seg_attr)
-                    )
+                    if (seg_start + span_end - 1) // width < max_body_y:
+                        link_spans.append(
+                            (seg_start + span_start, seg_start + span_end, url, seg_text[span_start:span_end], seg_attr)
+                        )
                 if seg_attr & curses.A_UNDERLINE and seg_attr & curses.A_BOLD:
                     if label_start is None:
                         label_start, label_attr, label_parts = seg_start, seg_attr, []
@@ -1007,7 +1102,7 @@ def _draw_tui(
                 else:
                     if label_start is not None and seg_attr & curses.A_DIM:
                         label_match = re.fullmatch(r" ?\((https?://[^\s)\x00-\x1f\x7f]+)\)", seg_text)
-                        if label_match:
+                        if label_match and (label_end - 1) // width < max_body_y:
                             run_text = "".join(label_parts)[:label_end - label_start]
                             link_spans.append((label_start, label_end, label_match.group(1), run_text, label_attr))
                     label_start, label_parts = None, []
@@ -1017,23 +1112,57 @@ def _draw_tui(
                     cur_col -= width
                     cur_row += 1
             end_row, end_col = stdscr.getyx()
-            row = end_row + (1 if end_col else 0)
+            row = max(row + entry_h, end_row + (1 if end_col else 0))
         except curses.error:
-            row += 1
+            row += entry_h
+
+    has_above = shown_scroll > 0
+    has_below = visible_end < len(body)
+    scrollable = max_scroll > 0 or has_above or has_below
+    try:
+        stdscr.addnstr(divider_y, 0, "─" * (width - 1), width - 1, curses.A_DIM)
+        if scrollable:
+            if has_above and has_below:
+                scroll_badge = " ↑↓ scroll (wheel / ^U ^D) "
+            elif has_above:
+                scroll_badge = " ↑ more above (wheel / ^U) "
+            else:
+                scroll_badge = " ↓ more below (wheel / ^D) "
+            badge_w = _str_width(scroll_badge)
+            if badge_w < width - 2:
+                stdscr.addnstr(
+                    divider_y,
+                    max(0, width - 1 - badge_w),
+                    scroll_badge,
+                    width - 1,
+                    curses.color_pair(1) | curses.A_BOLD,
+                )
+    except curses.error:
+        pass
+
+    if layout_out is not None:
+        layout_out.update(
+            {
+                "list_start_y": list_start_y,
+                "list_end_y": list_end_y,
+                "list_scroll_start": scroll_start,
+                "body_start_y": body_start,
+                "max_scroll": max_scroll,
+            }
+        )
 
     if note_pick_idx is not None:
         limit = min(len(saved_notes), 9)
         footer = f" Edit note: 1-{limit} or ↑/↓ + Enter · d: delete · Esc: cancel "
     else:
         edit_hint = " · e: edit" if saved_notes else ""
+        scroll_hint = " · ^U/^D: scroll" if scrollable else ""
         if current.options is not None:
-            footer = f" 1-9: pick · n: note{edit_hint} · ^V: img · r: reply alone · d: dismiss · c: copy · a: all · q: close "
+            footer = f" 1-9: pick · n: note{edit_hint} · ^V: img · r: reply alone · d: dismiss · c: copy · a: all{scroll_hint} · q: close "
         elif current.text_answer:
-            footer = f" Enter: reply · n: note{edit_hint} · ^V: img · d: dismiss · c: copy · a: all · q/Esc: close "
+            footer = f" Enter: reply · n: note{edit_hint} · ^V: img · d: dismiss · c: copy · a: all{scroll_hint} · q/Esc: close "
         else:
-            footer = f" Enter: done · n: note{edit_hint} · ^V: img · r: reply alone · d: dismiss · c: copy · a: all · q: close "
-        if md_rendered:
-            footer = footer.replace("close", "PgUp/PgDn: scroll · close", 1)
+            footer = f" Enter: done · n: note{edit_hint} · ^V: img · r: reply alone · d: dismiss · c: copy · a: all{scroll_hint} · q: close "
 
     try:
         stdscr.addnstr(height - 2, 0, "─" * (width - 1), width - 1, curses.A_DIM)
@@ -1156,6 +1285,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         if items and items[selected].id != scroll_id:
             scroll = 0
             scroll_id = items[selected].id
+        layout: dict[str, int] = {}
         scroll = _draw_tui(
             stdscr,
             items,
@@ -1166,6 +1296,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             pane_id=pane_id,
             flash=flash,
             scroll=scroll,
+            layout_out=layout,
         )
 
         key = stdscr.getch()
@@ -1173,6 +1304,9 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             continue
         _key_log(f"getch={key!r}")
         flash = ""
+
+        page_step = max(1, stdscr.getmaxyx()[0] - 8)
+        half_page = max(1, page_step // 2)
 
         if key == 27:
             seq = _escape_sequence(stdscr, 500, first_ms=_ESC_FIRST_MS)
@@ -1182,16 +1316,45 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             if _pasted_text(seq) is not None:
                 flash = "Paste ignored: press [n] first to paste into a note."
             elif items:
+                mouse = _mouse_event_for_escape(seq)
+                if mouse is not None:
+                    kind, _mcol, mrow = mouse
+                    in_list = layout.get("list_start_y", 0) <= mrow < layout.get("list_end_y", 0)
+                    if kind == "wheel_up":
+                        if in_list and len(items) > 1:
+                            selected = max(0, selected - 1)
+                        else:
+                            scroll = max(0, scroll - 3)
+                    elif kind == "wheel_down":
+                        if in_list and len(items) > 1:
+                            selected = min(len(items) - 1, selected + 1)
+                        else:
+                            scroll += 3
+                    elif kind == "click" and in_list:
+                        clicked = layout.get("list_scroll_start", 0) + (mrow - layout.get("list_start_y", 0))
+                        if 0 <= clicked < len(items):
+                            selected = clicked
+                    continue
                 action = _navigation_for_escape(seq)
                 _key_log(f"esc action={action!r}")
                 if action == "up":
-                    selected = (selected - 1) % len(items)
+                    if len(items) > 1:
+                        selected = (selected - 1) % len(items)
+                    else:
+                        scroll = max(0, scroll - 1)
                 elif action == "down":
-                    selected = (selected + 1) % len(items)
+                    if len(items) > 1:
+                        selected = (selected + 1) % len(items)
+                    else:
+                        scroll += 1
+                elif action == "scroll_up":
+                    scroll = max(0, scroll - 1)
+                elif action == "scroll_down":
+                    scroll += 1
                 elif action == "pgup":
-                    scroll = max(0, scroll - max(1, stdscr.getmaxyx()[0] - 8))
+                    scroll = max(0, scroll - page_step)
                 elif action == "pgdn":
-                    scroll += max(1, stdscr.getmaxyx()[0] - 8)
+                    scroll += page_step
             continue
         if key == ord("q"):
             return
@@ -1204,16 +1367,34 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         if not items:
             continue
         if key in (curses.KEY_UP, ord("k")):
-            selected = (selected - 1) % len(items)
+            if len(items) > 1:
+                selected = (selected - 1) % len(items)
+            else:
+                scroll = max(0, scroll - 1)
             continue
         if key in (curses.KEY_DOWN, ord("j")):
-            selected = (selected + 1) % len(items)
+            if len(items) > 1:
+                selected = (selected + 1) % len(items)
+            else:
+                scroll += 1
+            continue
+        if key in (curses.KEY_SR, ord("K")):
+            scroll = max(0, scroll - 1)
+            continue
+        if key in (curses.KEY_SF, ord("J")):
+            scroll += 1
+            continue
+        if key == 21:  # Ctrl+U
+            scroll = max(0, scroll - half_page)
+            continue
+        if key == 4:  # Ctrl+D
+            scroll += half_page
             continue
         if key == curses.KEY_PPAGE:
-            scroll = max(0, scroll - max(1, stdscr.getmaxyx()[0] - 8))
+            scroll = max(0, scroll - page_step)
             continue
         if key == curses.KEY_NPAGE:
-            scroll += max(1, stdscr.getmaxyx()[0] - 8)
+            scroll += page_step
             continue
 
         current = items[selected]
@@ -1291,15 +1472,26 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                         if seq is None:
                             pick_idx = -1
                             break
+                        mouse = _mouse_event_for_escape(seq)
+                        if mouse is not None:
+                            if mouse[0] == "wheel_up":
+                                scroll = max(0, scroll - 3)
+                            elif mouse[0] == "wheel_down":
+                                scroll += 3
+                            continue
                         action = _navigation_for_escape(seq)
                         if action == "up":
                             pick_idx = (pick_idx - 1) % len(item_notes)
                         elif action == "down":
                             pick_idx = (pick_idx + 1) % len(item_notes)
+                        elif action == "scroll_up":
+                            scroll = max(0, scroll - 1)
+                        elif action == "scroll_down":
+                            scroll += 1
                         elif action == "pgup":
-                            scroll = max(0, scroll - max(1, stdscr.getmaxyx()[0] - 8))
+                            scroll = max(0, scroll - page_step)
                         elif action == "pgdn":
-                            scroll += max(1, stdscr.getmaxyx()[0] - 8)
+                            scroll += page_step
                         continue
                     if pkey == ord("q"):
                         pick_idx = -1
@@ -1309,6 +1501,24 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                         continue
                     if pkey in (curses.KEY_DOWN, ord("j")):
                         pick_idx = (pick_idx + 1) % len(item_notes)
+                        continue
+                    if pkey in (curses.KEY_SR, ord("K")):
+                        scroll = max(0, scroll - 1)
+                        continue
+                    if pkey in (curses.KEY_SF, ord("J")):
+                        scroll += 1
+                        continue
+                    if pkey == 21:
+                        scroll = max(0, scroll - half_page)
+                        continue
+                    if pkey == 4:
+                        scroll += half_page
+                        continue
+                    if pkey == curses.KEY_PPAGE:
+                        scroll = max(0, scroll - page_step)
+                        continue
+                    if pkey == curses.KEY_NPAGE:
+                        scroll += page_step
                         continue
                     if pkey in (ord("\n"), ord("\r"), curses.KEY_ENTER):
                         break
@@ -1521,8 +1731,9 @@ def main(argv: list[str] | None = None) -> int:
 
     for signum in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(signum, _exit_on_signal)
-    # Bracketed paste mode makes the terminal frame a paste, so a line break in it never reads as Enter.
-    sys.stdout.write("\x1b[?2004h")
+    # Bracketed paste frames pastes so a line break never reads as Enter;
+    # normal + SGR mouse reporting (1000+1006) delivers trackpad/wheel scroll and list clicks.
+    sys.stdout.write("\x1b[?2004h\x1b[?1000h\x1b[?1006h")
     sys.stdout.flush()
     try:
         curses.wrapper(lambda stdscr: _run_tui(stdscr, initial_all=bool(args.all)))
@@ -1530,7 +1741,7 @@ def main(argv: list[str] | None = None) -> int:
         _key_log("traceback:\n" + traceback.format_exc())
         raise
     finally:
-        sys.stdout.write("\x1b[?2004l")
+        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?2004l")
         sys.stdout.flush()
     return 0
 

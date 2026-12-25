@@ -73,8 +73,8 @@ A note or reply longer than 4000 characters is not carried in the answer text: i
 
 The selected item opens with the local date and time it was added, to the minute; `list` puts that time before each id.
 
-- `↑`/`↓` or `j`/`k`: select item
-- `PgUp`/`PgDn`: scroll the selected item's detail when it runs past the pane
+- `↑`/`↓` or `j`/`k`: select item (or scroll the body line-by-line when only one item is shown)
+- Mouse/trackpad wheel, `Ctrl+D`/`Ctrl+U`, `PgUp`/`PgDn`, `Shift+↑`/`Shift+↓`, or `J`/`K`: scroll the selected item's detail when it runs past the pane (wheel or click over the list row switches items; hold Option/Shift to drag-select text, or press `c` to copy)
 - `Enter`: mark done (or pick first option; on a text-answer item, submit saved notes/images or prompt for a single answer when none are saved)
 - `1`-`9`: pick numbered option
 - `n`: add a new saved note without sending (repeatable for multiple notes, including on text-answer items); while typing, `Ctrl+V` attaches a clipboard image and `Option+Backspace` (Esc then DEL) deletes a word. Pasted or dictated text stays in the note with its line breaks as spaces: the TUI turns on bracketed paste, and reads a line break followed at once by more input as text, not Enter. A paste in the item list is ignored.

@@ -1846,6 +1846,163 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertIn(f"Resolved [{item.id}]", resolved.stdout)
         self.assertEqual(store.drain_notices(conversation_id="conv-tui"), [])
 
+    def test_tui_scrolls_wrapped_lines_and_plain_overflow_without_hitting_footer(self) -> None:
+        # 12 logical lines where long URLs wrap to 3 rows each (> avail=17 on 24x80):
+        # previously len(body) <= avail clamped shown_scroll to 0 so the options were unreachable.
+        long_url = "https://example.com/" + "a" * 150
+        detail = "\n".join(f"{i}: {long_url}" for i in range(6))
+        store.add_item(
+            title="Long wrapped plain item",
+            detail=detail,
+            options=("Pick one", "Pick two"),
+            conversation_id="conv-wrap-scroll",
+        )
+        win = self._run_fake_tui([ord("q")])
+        joined0 = "\n".join(win.texts)
+        self.assertIn("↓ more below", joined0)
+        self.assertIn("^U/^D: scroll · q: close", joined0)
+        self.assertNotIn("q: PgUp/PgDn", joined0)
+        self.assertNotIn("[1] Pick one", joined0)
+
+        # Ctrl+D scrolls down to reveal the options at the bottom; Ctrl+U returns to the top.
+        win_scrolled = self._run_fake_tui([4, 4, 4, ord("q")])
+        joined_scrolled = "\n".join(win_scrolled.texts)
+        self.assertIn("[1] Pick one", joined_scrolled)
+        self.assertIn("↑ more above", joined_scrolled)
+
+    def test_tui_keyboard_and_sgr_mouse_scroll_and_list_click(self) -> None:
+        detail = "\n".join(f"Line {i:02d} body text" for i in range(40))
+        first = store.add_item(
+            title="First long item",
+            detail=detail,
+            options=("Accept first", "Skip"),
+            conversation_id="conv-scroll-keys",
+        )
+        # Single-item pane: Down/j/J/Shift+Down/Ctrl+D and SGR wheel down all scroll the body.
+        win_single = self._run_fake_tui(
+            [
+                curses.KEY_DOWN,
+                ord("j"),
+                ord("J"),
+                curses.KEY_SF,
+                27,  # raw CSI Shift+Down
+                4,  # Ctrl+D
+                27,  # SGR wheel down on body row 10
+                27,  # SGR wheel down on body row 10
+                27,  # SGR wheel down on body row 10
+                27,  # SGR wheel down on body row 10
+                27,  # SGR wheel down on body row 10
+                ord("q"),
+            ],
+            wch_events=[
+                *"[1;2B",
+                *"[<65;10;10M",
+                *"[<65;10;10M",
+                *"[<65;10;10M",
+                *"[<65;10;10M",
+                *"[<65;10;10M",
+            ],
+        )
+        self.assertIn("[1] Accept first", "\n".join(win_single.texts))
+
+        # Multi-item pane: wheel over body scrolls current item without switching;
+        # wheel or left-click over list row switches selection; mouse event during confirm
+        # does not dismiss or leak digits to pick an option.
+        second = store.add_item(
+            title="Second item",
+            detail="Short second detail",
+            options=("Second opt",),
+            conversation_id="conv-scroll-keys",
+        )
+        win_multi = self._run_fake_tui(
+            [
+                *([27] * 10),  # SGR wheel down over body (1-based row 12) -> scrolls first item to options
+                ord("d"),  # open dismiss confirm
+                27,  # stray SGR wheel during confirm -> ignored (does not dismiss or leak digits)
+                ord("n"),  # answer no to dismiss
+                27,  # SGR left-click on 2nd list row (y=3 -> 1-based row 4) -> selects second item
+                ord("1"),  # pick option 1 on second item
+                ord("q"),
+            ],
+            wch_events=[
+                *(list("[<65;10;12M") * 10),
+                *"[<65;10;12M",
+                *"[<0;5;4M",
+            ],
+        )
+        self.assertIn("[1] Accept first", "\n".join(win_multi.texts))
+        # First item was NOT dismissed and NOT answered; second item was selected by click and answered.
+        self.assertEqual([i.id for i in store.list_items(all_panes=True)], [first.id])
+        [pending] = store.drain_pending_answers(conversation_id="conv-scroll-keys")
+        self.assertIn(second.id, pending.text)
+        self.assertIn('picked "Second opt"', pending.text)
+
+    def test_pty_sgr_mouse_wheel_scrolls_and_restores_mouse_modes(self) -> None:
+        detail = "\n\n".join(f"Paragraph {i}: details for scrolling check." for i in range(25))
+        store.add_item(
+            title="Long PTY scroll item",
+            detail=detail,
+            options=("Approve B3", "Hold"),
+            markdown=True,
+            conversation_id="conv-pty-scroll",
+        )
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPTS_DIR / "popup.py")],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        initial = bytearray()
+        after_scroll = bytearray()
+        after_exit = bytearray()
+
+        def drain(buf: bytearray, wait_s: float) -> None:
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master_fd], [], [], 0.05)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master_fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+
+        try:
+            drain(initial, 0.5)
+            # Send SGR wheel-down ticks on body row 12 to reach the options past the fold.
+            for _ in range(15):
+                os.write(master_fd, b"\x1b[<65;15;12M")
+                time.sleep(0.02)
+            drain(after_scroll, 0.4)
+            os.write(master_fd, b"q")
+            drain(after_exit, 0.4)
+            rc = proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master_fd)
+
+        self.assertEqual(rc, 0)
+        init_text = initial.decode("utf-8", errors="replace")
+        scroll_text = after_scroll.decode("utf-8", errors="replace")
+        exit_text = after_exit.decode("utf-8", errors="replace")
+        self.assertIn("\x1b[?1000h\x1b[?1006h", init_text)
+        self.assertIn("more below", init_text)
+        self.assertNotIn("[1] Approve B3", init_text)
+        self.assertIn("[1] Approve B3", scroll_text)
+        self.assertIn("\x1b[?1006l\x1b[?1000l", exit_text)
+
 
 if __name__ == "__main__":
     unittest.main()
