@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "waiting-on-you",
   "displayName": "Waiting on You",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Non-blocking actions and questions for the user in Muse: woy MCP tools and pickup hooks over the shared waiting-on-you store.",
   "compat": {
     "source": "native",

@@ -984,52 +984,64 @@ def resolve_pane_for_conversation(
     env_pane: str | None = None,
 ) -> str | None:
     """Resolve the herdr pane hosting `conversation_id`, guarding against a shared `agy server`
-    inheriting another pane's `HERDR_PANE_ID`."""
+    inheriting another pane's `HERDR_PANE_ID` (even when herdr's own session hook was poisoned by
+    that inherited `HERDR_PANE_ID`)."""
     conv = clean_text(conversation_id)
     pane = clean_text(env_pane)
     if conv is None:
         return pane
 
-    if pane is not None:
-        live_conv = live_pane_conversation(pane)
-        if live_conv == conv:
-            return pane
-        if live_conv is not None and live_conv != conv:
-            pane = None
-
     with _locked_state() as (_path, state):
         sessions = dict(state.pane_sessions)
-
-    if pane is not None:
-        recorded_conv = clean_text(sessions.get(pane, {}).get("conversationId"))
-        if recorded_conv is not None and recorded_conv != conv:
-            pane = None
-        else:
-            return pane
-
-    live_agents = _herdr_live_agents()
-    live_pane_ids: set[str] = set()
-    for agent in live_agents:
-        agent_pane = clean_text(agent.get("pane_id"))
-        if agent_pane is None:
-            continue
-        live_pane_ids.add(agent_pane)
-        session = agent.get("agent_session")
-        session_val = clean_text(session.get("value")) if isinstance(session, dict) else None
-        if session_val == conv:
-            return agent_pane
 
     matched_recorded = [
         pane_key
         for pane_key, entry in sessions.items()
         if clean_text(entry.get("conversationId")) == conv
     ]
+    if pane is not None and pane in matched_recorded:
+        return pane
+
+    # Client-side statusline renders run in each real pane and record pane_sessions, whereas a
+    # shared `agy server` runs hooks (including herdr's own agent_session hook) with the server's
+    # inherited HERDR_PANE_ID. Never trust env_pane when pane_sessions says it hosts another conv.
+    if pane is not None:
+        recorded_conv = clean_text(sessions.get(pane, {}).get("conversationId"))
+        if recorded_conv is not None and recorded_conv != conv:
+            pane = None
+
+    live_agents = _herdr_live_agents()
+    live_pane_ids: set[str] = set()
+    for agent in live_agents:
+        agent_pane = clean_text(agent.get("pane_id"))
+        if agent_pane is not None:
+            live_pane_ids.add(agent_pane)
+
     if matched_recorded:
         if live_pane_ids:
             for pane_key in reversed(matched_recorded):
                 if pane_key in live_pane_ids:
                     return pane_key
         return matched_recorded[-1]
+
+    for agent in live_agents:
+        agent_pane = clean_text(agent.get("pane_id"))
+        if agent_pane is None:
+            continue
+        recorded_for_agent = clean_text(sessions.get(agent_pane, {}).get("conversationId"))
+        if recorded_for_agent is not None and recorded_for_agent != conv:
+            continue
+        session = agent.get("agent_session")
+        session_val = clean_text(session.get("value")) if isinstance(session, dict) else None
+        if session_val == conv:
+            return agent_pane
+
+    if pane is not None:
+        live_conv = live_pane_conversation(pane)
+        if live_conv is not None and live_conv != conv:
+            return None
+        return pane
+
     return None
 
 
@@ -1041,10 +1053,19 @@ def live_pane_conversation(pane_id: str) -> str | None:
 
 def _herdr_pane_conversation_id(pane_id: str) -> str | None:
     conv_id = live_pane_conversation(pane_id)
-    if conv_id is not None:
-        return conv_id
     with _locked_state() as (_path, state):
-        return clean_text(state.pane_sessions.get(pane_id, {}).get("conversationId"))
+        sessions = dict(state.pane_sessions)
+    recorded = clean_text(sessions.get(pane_id, {}).get("conversationId"))
+    if conv_id is not None:
+        if recorded is not None and recorded != conv_id:
+            owned_elsewhere = any(
+                other_pane != pane_id and clean_text(entry.get("conversationId")) == conv_id
+                for other_pane, entry in sessions.items()
+            )
+            if owned_elsewhere:
+                return recorded
+        return conv_id
+    return recorded
 
 
 RELAY_TIMEOUT_SECONDS = 60

@@ -2134,6 +2134,36 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertNotIn("isError", mcp_server.handle_tool_call("resolve", {"id": item.id}))
         self.assertEqual(store.list_items(all_panes=True), [])
 
+    def test_shared_agy_server_ignores_poisoned_herdr_agent_session_on_server_pane(self) -> None:
+        # w12:p1F hosts conv-server; w3T:p8 hosts conv-mgr (recorded via statusline).
+        store.record_pane_session("w12:p1F", "conv-server", "/tmp/server")
+        os.environ["HERDR_PANE_ID"] = "w3T:p8"
+        statusline.render_statusline({"conversation_id": "conv-mgr", "cwd": "/tmp/mgr"})
+        mgr_item = store.add_item(title="Staging smoke", pane_id="w3T:p8", conversation_id="conv-mgr")
+
+        # Shared `agy server` inherited HERDR_PANE_ID=w12:p1F, so herdr's own antigravity_cli hook
+        # poisoned herdr's agent_session on w12:p1F to report conv-mgr.
+        os.environ["HERDR_PANE_ID"] = "w12:p1F"
+        poisoned_agents = [
+            {"pane_id": "w12:p1F", "agent_session": {"value": "conv-mgr"}},
+            {"pane_id": "w3T:p8"},
+        ]
+        with (
+            mock.patch.object(store, "live_pane_conversation", return_value="conv-mgr"),
+            mock.patch.object(store, "_herdr_live_agents", return_value=poisoned_agents),
+        ):
+            # Hooks for conv-mgr must still resolve to w3T:p8 and NOT rewrite mgr_item to w12:p1F.
+            self.assertEqual(
+                store.resolve_pane_for_conversation("conv-mgr", env_pane="w12:p1F"),
+                "w3T:p8",
+            )
+            hook.handle_hook({"hookEventName": "PreInvocation", "conversationId": "conv-mgr", "cwd": "/tmp/mgr"})
+            [still_mgr] = store.list_items(all_panes=True)
+            self.assertEqual(still_mgr.id, mgr_item.id)
+            self.assertEqual(still_mgr.pane_id, "w3T:p8")
+            # And opening the popup on w12:p1F must still identify conv-server, not conv-mgr.
+            self.assertEqual(store._herdr_pane_conversation_id("w12:p1F"), "conv-server")
+
 
 if __name__ == "__main__":
     unittest.main()
