@@ -1937,7 +1937,7 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertIn(second.id, pending.text)
         self.assertIn('picked "Second opt"', pending.text)
 
-    def test_pty_sgr_mouse_wheel_scrolls_and_restores_mouse_modes(self) -> None:
+    def test_pty_alternate_scroll_keeps_mouse_reporting_off_and_scrolls_body(self) -> None:
         detail = "\n\n".join(f"Paragraph {i}: details for scrolling check." for i in range(25))
         store.add_item(
             title="Long PTY scroll item",
@@ -1979,10 +1979,8 @@ class WaitingOnYouTest(unittest.TestCase):
 
         try:
             drain(initial, 0.5)
-            # Send SGR wheel-down ticks on body row 12 to reach the options past the fold.
-            for _ in range(15):
-                os.write(master_fd, b"\x1b[<65;15;12M")
-                time.sleep(0.02)
+            # Alternate scroll (?1007h) translates wheel down to Down arrows, and Ctrl+D jumps half-page.
+            os.write(master_fd, b"\x04" * 6)
             drain(after_scroll, 0.4)
             os.write(master_fd, b"q")
             drain(after_exit, 0.4)
@@ -1997,11 +1995,12 @@ class WaitingOnYouTest(unittest.TestCase):
         init_text = initial.decode("utf-8", errors="replace")
         scroll_text = after_scroll.decode("utf-8", errors="replace")
         exit_text = after_exit.decode("utf-8", errors="replace")
-        self.assertIn("\x1b[?1000h\x1b[?1006h", init_text)
+        self.assertIn("\x1b[?1007h", init_text)
+        self.assertNotIn("\x1b[?1000h", init_text)
         self.assertIn("more below", init_text)
         self.assertNotIn("[1] Approve B3", init_text)
         self.assertIn("[1] Approve B3", scroll_text)
-        self.assertIn("\x1b[?1006l\x1b[?1000l", exit_text)
+        self.assertIn("\x1b[?1007l", exit_text)
 
     def test_tui_key_mouse_drains_sgr_tail_in_list_confirm_and_prompt(self) -> None:
         # On Linux ncurses 6.4+ (kmous=\E[<), keypad mode returns KEY_MOUSE and leaves

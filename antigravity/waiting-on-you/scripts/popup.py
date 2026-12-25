@@ -1145,12 +1145,20 @@ def _draw_tui(
     try:
         stdscr.addnstr(divider_y, 0, "─" * (width - 1), width - 1, curses.A_DIM)
         if scrollable:
-            if has_above and has_below:
-                scroll_badge = " ↑↓ scroll (wheel / ^U ^D) "
-            elif has_above:
-                scroll_badge = " ↑ more above (wheel / ^U) "
+            if len(items) == 1:
+                if has_above and has_below:
+                    scroll_badge = " ↑↓ scroll (wheel / ^U ^D) "
+                elif has_above:
+                    scroll_badge = " ↑ more above (wheel / ^U) "
+                else:
+                    scroll_badge = " ↓ more below (wheel / ^D) "
             else:
-                scroll_badge = " ↓ more below (wheel / ^D) "
+                if has_above and has_below:
+                    scroll_badge = " ↑↓ scroll (^U ^D / J K) "
+                elif has_above:
+                    scroll_badge = " ↑ more above (^U / K) "
+                else:
+                    scroll_badge = " ↓ more below (^D / J) "
             badge_w = _str_width(scroll_badge)
             if badge_w < width - 2:
                 stdscr.addnstr(
@@ -1773,8 +1781,9 @@ def main(argv: list[str] | None = None) -> int:
     for signum in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(signum, _exit_on_signal)
     # Bracketed paste frames pastes so a line break never reads as Enter;
-    # normal + SGR mouse reporting (1000+1006) delivers trackpad/wheel scroll and list clicks.
-    sys.stdout.write("\x1b[?2004h\x1b[?1000h\x1b[?1006h")
+    # alternate scroll (?1007h) routes wheel/trackpad to Up/Down in alternate screen without turning on
+    # mouse reporting (?1000h), keeping herdr's native click-drag and double-click URL selection intact.
+    sys.stdout.write("\x1b[?2004h\x1b[?1007h")
     sys.stdout.flush()
     try:
         curses.wrapper(lambda stdscr: _run_tui(stdscr, initial_all=bool(args.all)))
@@ -1782,7 +1791,7 @@ def main(argv: list[str] | None = None) -> int:
         _key_log("traceback:\n" + traceback.format_exc())
         raise
     finally:
-        sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?2004l")
+        sys.stdout.write("\x1b[?1007l\x1b[?2004l")
         sys.stdout.flush()
     return 0
 
