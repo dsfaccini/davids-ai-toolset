@@ -2036,6 +2036,104 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertEqual(store.load_drafts(), {item.id: (("hi!",), ())})
         self.assertEqual([i.id for i in store.list_items(all_panes=True)], [item.id])
 
+    def test_shared_agy_server_binds_woy_calls_and_hooks_to_caller_not_server_env(self) -> None:
+        # Pane w12:p1F (conv-server) started `agy server`, so the shared server & MCP process
+        # carry HERDR_PANE_ID=w12:p1F and ANTIGRAVITY_CONVERSATION_ID=conv-server.
+        store.record_pane_session("w12:p1F", "conv-server", "/tmp/server")
+        # Pane w3T:p8 (conv-mgr) renders its statusline in its own client TUI process.
+        os.environ["HERDR_PANE_ID"] = "w3T:p8"
+        statusline.render_statusline({"conversation_id": "conv-mgr", "cwd": "/tmp/mgr"})
+
+        # Now simulate shared agy server environment (inherited from w12:p1F).
+        os.environ["HERDR_PANE_ID"] = "w12:p1F"
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "conv-server"
+
+        # Pane w3T:p8 calls woy add via PreToolUse + shared mcp_server.
+        pre = hook.handle_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-mgr",
+                "cwd": "/tmp/mgr",
+                "toolCall": {
+                    "id": "toolu_1",
+                    "name": "waiting-on-you_woy__add",
+                    "args": {"title": "Run ashburn_upgrade"},
+                },
+            }
+        )
+        self.assertEqual(pre, {"decision": "allow"})
+        added = mcp_server.handle_tool_call("add", {"title": "Run ashburn_upgrade"})
+        self.assertNotIn("isError", added)
+
+        # Item must bind to w3T:p8 / conv-mgr / /tmp/mgr, NOT w12:p1F / conv-server.
+        [item] = store.list_items(all_panes=True)
+        self.assertEqual(item.pane_id, "w3T:p8")
+        self.assertEqual(item.conversation_id, "conv-mgr")
+        self.assertEqual(item.cwd, "/tmp/mgr")
+
+        # Server's own paneSessions entry for w12:p1F must not have been overwritten.
+        raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(raw["paneSessions"]["w12:p1F"]["conversationId"], "conv-server")
+        self.assertEqual(raw["paneSessions"]["w3T:p8"]["conversationId"], "conv-mgr")
+
+        # Shared-server `list` for conv-mgr sees its item; for conv-server sees nothing.
+        hook.handle_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-mgr",
+                "cwd": "/tmp/mgr",
+                "toolCall": {"id": "toolu_2", "name": "waiting-on-you_woy__list", "args": {}},
+            }
+        )
+        listed_mgr = mcp_server.handle_tool_call("list", {})
+        self.assertIn("Run ashburn_upgrade", str(listed_mgr))
+
+        hook.handle_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-server",
+                "cwd": "/tmp/server",
+                "toolCall": {"id": "toolu_3", "name": "waiting-on-you_woy__list", "args": {}},
+            }
+        )
+        listed_srv = mcp_server.handle_tool_call("list", {})
+        self.assertIn("Nothing waiting on you.", str(listed_srv))
+
+        # Answering conv-server's item must NOT drain into conv-mgr's PreInvocation.
+        srv_item = store.add_item(title="Server task", pane_id="w12:p1F", conversation_id="conv-server")
+        store.answer_item(srv_item.id)
+        self.assertEqual(
+            hook.handle_hook({"hookEventName": "PreInvocation", "conversationId": "conv-mgr", "cwd": "/tmp/mgr"}),
+            {},
+        )
+        # And conv-server still receives its own answer.
+        srv_pre = hook.handle_hook(
+            {"hookEventName": "PreInvocation", "conversationId": "conv-server", "cwd": "/tmp/server"}
+        )
+        self.assertIn("Server task", str(srv_pre))
+
+        # Shared-server `resolve` from conv-server cannot remove conv-mgr's item; conv-mgr can.
+        hook.handle_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-server",
+                "cwd": "/tmp/server",
+                "toolCall": {"id": "toolu_4", "name": "waiting-on-you_woy__resolve", "args": {"id": item.id}},
+            }
+        )
+        self.assertTrue(mcp_server.handle_tool_call("resolve", {"id": item.id}).get("isError"))
+
+        hook.handle_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-mgr",
+                "cwd": "/tmp/mgr",
+                "toolCall": {"id": "toolu_5", "name": "waiting-on-you_woy__resolve", "args": {"id": item.id}},
+            }
+        )
+        self.assertNotIn("isError", mcp_server.handle_tool_call("resolve", {"id": item.id}))
+        self.assertEqual(store.list_items(all_panes=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()

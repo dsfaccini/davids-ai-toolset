@@ -21,6 +21,12 @@ def render_statusline(payload: dict[str, object], *, shortcut: str = "prefix+y")
         payload.get("session_id")
     )
     pane_id = store.clean_text(os.environ.get("HERDR_PANE_ID"))
+    if pane_id is not None and conversation_id is not None:
+        store.record_pane_session_if_changed(
+            pane_id,
+            conversation_id,
+            store.clean_text(payload.get("cwd")),
+        )
     items = store.list_items(
         pane_id=pane_id,
         conversation_id=conversation_id,

@@ -164,6 +164,15 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
     if codex and thread is None:
         return _text_result("Trust the waiting-on-you hooks in Codex /hooks to bind this call to its thread.", is_error=True)
 
+    bound: store.PendingToolCall | None = None
+    if not codex and name in ("add", "resolve", "list"):
+        match_key = (
+            store.clean_text(arguments.get("title")) or ""
+            if name == "add"
+            else (store.clean_text(arguments.get("id")) or "" if name == "resolve" else "")
+        )
+        bound = store.pop_pending_tool_call(name, match_key)
+
     if name == "add":
         title = store.clean_text(arguments.get("title"))
         if title is None:
@@ -189,6 +198,21 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
         if arguments.get("route") is not None and route is None:
             return _text_result(store.ROUTE_ERROR, is_error=True)
         poller = _watch_poller() if watch is not None else None
+        if codex:
+            conv_arg = thread
+            pane_arg = store.clean_text(arguments.get("_woy_pane"))
+            cwd_arg = store.clean_text(arguments.get("_woy_cwd"))
+            use_env = False
+        elif bound is not None:
+            conv_arg = bound.conversation_id
+            pane_arg = bound.pane_id
+            cwd_arg = bound.cwd
+            use_env = False
+        else:
+            conv_arg = None
+            pane_arg = None
+            cwd_arg = None
+            use_env = True
         item = store.add_item(
             title=title,
             detail=store.clean_text(arguments.get("detail")),
@@ -196,10 +220,10 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
             options=options,
             text_answer=text_answer,
             markdown=arguments.get("markdown") is True,
-            conversation_id=thread,
-            pane_id=store.clean_text(arguments.get("_woy_pane")) if codex else None,
-            cwd=store.clean_text(arguments.get("_woy_cwd")) if codex else None,
-            use_environment=not codex,
+            conversation_id=conv_arg,
+            pane_id=pane_arg,
+            cwd=cwd_arg,
+            use_environment=use_env,
             watch=watch,
             dismiss_on=dismiss_on,
             watch_owner=poller.owner_id if poller is not None else None,
@@ -217,14 +241,22 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
         item_id = store.clean_text(arguments.get("id"))
         if item_id is None:
             return _text_result("id is required", is_error=True)
-        removed = store.resolve_item(item_id, conversation_id=thread)
+        conv_scope = thread if codex else (bound.conversation_id if bound is not None else None)
+        removed = store.resolve_item(item_id, conversation_id=conv_scope)
         if removed is None:
             return _text_result(f"no item {item_id} on the pane", is_error=True)
         return _text_result(f"Removed {removed.id}.")
 
     if name == "list":
-        pane_id = None if codex else store.clean_text(os.environ.get("HERDR_PANE_ID"))
-        conv_id = thread if codex else store.clean_text(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+        if codex:
+            pane_id = None
+            conv_id = thread
+        elif bound is not None:
+            pane_id = bound.pane_id
+            conv_id = bound.conversation_id
+        else:
+            pane_id = store.clean_text(os.environ.get("HERDR_PANE_ID"))
+            conv_id = store.clean_text(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
         items = store.list_items(
             pane_id=pane_id,
             conversation_id=conv_id,

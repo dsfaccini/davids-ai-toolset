@@ -30,6 +30,7 @@ WATCH_RUNNING = "running"
 WATCH_EXITED = "exited"
 WATCH_STOPPED = "stopped"
 WATCH_POLL_SECONDS = 1.0
+PENDING_TOOL_CALL_TTL_SECONDS = 30.0
 _LOGGER = logging.getLogger("waiting-on-you")
 # A shell reports a job killed by one of these signals as exit code 128 + the signal number.
 _KILLED_EXIT_CODES = frozenset(128 + sig for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGKILL, signal.SIGTERM))
@@ -238,6 +239,52 @@ class PendingNotice:
         )
 
 
+@dataclass(frozen=True)
+class PendingToolCall:
+    """Short-lived caller context written by PreToolUse so a shared-server MCP process binds to the caller."""
+
+    tool: str
+    match_key: str
+    created_at: float
+    conversation_id: str | None = None
+    pane_id: str | None = None
+    cwd: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {
+            "tool": self.tool,
+            "matchKey": self.match_key,
+            "createdAt": self.created_at,
+        }
+        if self.conversation_id is not None:
+            data["conversationId"] = self.conversation_id
+        if self.pane_id is not None:
+            data["paneId"] = self.pane_id
+        if self.cwd is not None:
+            data["cwd"] = self.cwd
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: object) -> PendingToolCall | None:
+        if not isinstance(raw, dict):
+            return None
+        tool = clean_text(raw.get("tool"))
+        if tool is None:
+            return None
+        match_raw = raw.get("matchKey")
+        match_key = clean_text(match_raw) or "" if isinstance(match_raw, str) else ""
+        created_raw = raw.get("createdAt")
+        created_at = float(created_raw) if isinstance(created_raw, (int, float)) else 0.0
+        return cls(
+            tool=tool,
+            match_key=match_key,
+            created_at=created_at,
+            conversation_id=clean_text(raw.get("conversationId")),
+            pane_id=clean_text(raw.get("paneId")),
+            cwd=clean_text(raw.get("cwd")),
+        )
+
+
 @dataclass
 class StoreState:
     items: list[WaitingItem]
@@ -245,6 +292,7 @@ class StoreState:
     pane_sessions: dict[str, dict[str, str]]
     pending_notices: list[PendingNotice]
     drafts: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]
+    pending_tool_calls: list[PendingToolCall]
 
 
 def clean_text(value: object) -> str | None:
@@ -342,7 +390,14 @@ def replies_dir() -> Path:
 
 
 def _empty_state() -> StoreState:
-    return StoreState(items=[], pending_answers=[], pane_sessions={}, pending_notices=[], drafts={})
+    return StoreState(
+        items=[],
+        pending_answers=[],
+        pane_sessions={},
+        pending_notices=[],
+        drafts={},
+        pending_tool_calls=[],
+    )
 
 
 def _load_unlocked(path: Path, now: float) -> StoreState:
@@ -413,12 +468,22 @@ def _load_unlocked(path: Path, now: float) -> StoreState:
             if draft_notes or draft_images:
                 drafts[draft_id] = (draft_notes, draft_images)
 
+    pending_tool_calls: list[PendingToolCall] = []
+    call_cutoff = now - PENDING_TOOL_CALL_TTL_SECONDS
+    raw_calls = raw.get("pendingToolCalls")
+    if isinstance(raw_calls, list):
+        for entry in raw_calls:
+            parsed_call = PendingToolCall.from_dict(entry)
+            if parsed_call is not None and parsed_call.created_at >= call_cutoff:
+                pending_tool_calls.append(parsed_call)
+
     return StoreState(
         items=items,
         pending_answers=pending,
         pane_sessions=pane_sessions,
         pending_notices=notices,
         drafts=drafts,
+        pending_tool_calls=pending_tool_calls,
     )
 
 
@@ -443,6 +508,8 @@ def _save_unlocked(path: Path, state: StoreState) -> None:
             for draft_id, (draft_notes, draft_images) in state.drafts.items()
         },
     }
+    if state.pending_tool_calls:
+        payload["pendingToolCalls"] = [call.to_dict() for call in state.pending_tool_calls]
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
@@ -497,6 +564,76 @@ def sync_herdr_pane(pane_id: str | None, open_count: int) -> None:
 
 def count_for_pane(items: list[WaitingItem], pane_id: str) -> int:
     return sum(1 for item in items if item.pane_id == pane_id)
+
+
+def record_pane_session_if_changed(
+    pane_id: str | None,
+    conversation_id: str | None,
+    cwd: str | None = None,
+) -> None:
+    """Fast-path pane_sessions registration for statusline renders: writes only when mapping changes."""
+    cleaned_pane = clean_text(pane_id)
+    cleaned_conv = clean_text(conversation_id)
+    cleaned_cwd = clean_text(cwd)
+    if cleaned_pane is None or cleaned_conv is None:
+        return
+    path = state_file_path()
+    if path.exists():
+        try:
+            raw: object = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict):
+            sessions = raw.get("paneSessions")
+            if isinstance(sessions, dict):
+                existing = sessions.get(cleaned_pane)
+                if isinstance(existing, dict) and existing.get("conversationId") == cleaned_conv:
+                    if cleaned_cwd is None or existing.get("cwd") == cleaned_cwd:
+                        return
+    record_pane_session(cleaned_pane, cleaned_conv, cleaned_cwd)
+
+
+def record_pending_tool_call(
+    tool: str,
+    match_key: str,
+    *,
+    conversation_id: str | None,
+    pane_id: str | None,
+    cwd: str | None,
+) -> None:
+    cleaned_tool = clean_text(tool)
+    if cleaned_tool is None:
+        return
+    entry = PendingToolCall(
+        tool=cleaned_tool,
+        match_key=clean_text(match_key) or "",
+        created_at=time.time(),
+        conversation_id=clean_text(conversation_id),
+        pane_id=clean_text(pane_id),
+        cwd=clean_text(cwd),
+    )
+    with _locked_state() as (path, state):
+        state.pending_tool_calls.append(entry)
+        _save_unlocked(path, state)
+
+
+def pop_pending_tool_call(tool: str, match_key: str) -> PendingToolCall | None:
+    cleaned_tool = clean_text(tool)
+    if cleaned_tool is None:
+        return None
+    cleaned_key = clean_text(match_key) or ""
+    matched: PendingToolCall | None = None
+    with _locked_state() as (path, state):
+        remaining: list[PendingToolCall] = []
+        for entry in state.pending_tool_calls:
+            if matched is None and entry.tool == cleaned_tool and entry.match_key == cleaned_key:
+                matched = entry
+            else:
+                remaining.append(entry)
+        if matched is not None:
+            state.pending_tool_calls = remaining
+            _save_unlocked(path, state)
+    return matched
 
 
 def record_pane_session(
@@ -808,6 +945,92 @@ def _herdr_pane_agent(pane_id: str) -> dict[str, object] | None:
         return None
     agent = result.get("agent")
     return agent if isinstance(agent, dict) else None
+
+
+def _herdr_live_agents() -> list[dict[str, object]]:
+    herdr = _herdr_bin()
+    if herdr is None:
+        return []
+    try:
+        proc = subprocess.run(
+            [herdr, "agent", "list"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    try:
+        parsed: object = json.loads(proc.stdout)
+    except ValueError:
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    result = parsed.get("result")
+    if not isinstance(result, dict):
+        return []
+    agents = result.get("agents")
+    if not isinstance(agents, list):
+        return []
+    return [agent for agent in agents if isinstance(agent, dict)]
+
+
+def resolve_pane_for_conversation(
+    conversation_id: str | None,
+    *,
+    env_pane: str | None = None,
+) -> str | None:
+    """Resolve the herdr pane hosting `conversation_id`, guarding against a shared `agy server`
+    inheriting another pane's `HERDR_PANE_ID`."""
+    conv = clean_text(conversation_id)
+    pane = clean_text(env_pane)
+    if conv is None:
+        return pane
+
+    if pane is not None:
+        live_conv = live_pane_conversation(pane)
+        if live_conv == conv:
+            return pane
+        if live_conv is not None and live_conv != conv:
+            pane = None
+
+    with _locked_state() as (_path, state):
+        sessions = dict(state.pane_sessions)
+
+    if pane is not None:
+        recorded_conv = clean_text(sessions.get(pane, {}).get("conversationId"))
+        if recorded_conv is not None and recorded_conv != conv:
+            pane = None
+        else:
+            return pane
+
+    live_agents = _herdr_live_agents()
+    live_pane_ids: set[str] = set()
+    for agent in live_agents:
+        agent_pane = clean_text(agent.get("pane_id"))
+        if agent_pane is None:
+            continue
+        live_pane_ids.add(agent_pane)
+        session = agent.get("agent_session")
+        session_val = clean_text(session.get("value")) if isinstance(session, dict) else None
+        if session_val == conv:
+            return agent_pane
+
+    matched_recorded = [
+        pane_key
+        for pane_key, entry in sessions.items()
+        if clean_text(entry.get("conversationId")) == conv
+    ]
+    if matched_recorded:
+        if live_pane_ids:
+            for pane_key in reversed(matched_recorded):
+                if pane_key in live_pane_ids:
+                    return pane_key
+        return matched_recorded[-1]
+    return None
 
 
 def live_pane_conversation(pane_id: str) -> str | None:

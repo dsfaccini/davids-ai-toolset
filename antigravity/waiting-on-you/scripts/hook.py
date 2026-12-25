@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -14,24 +15,64 @@ import store  # noqa: E402
 
 # How far before a watch was added a task-end message may have been written and still be read here.
 _TASK_END_LOOKBACK_SECONDS = 60.0
+_TOOL_SUFFIX_RE = re.compile(r"(?:^|[/:._-])(add|resolve|list)$")
+
+
+def _tool_call_name_and_key(payload: dict[str, object]) -> tuple[str, str] | None:
+    tool_call = payload.get("toolCall")
+    if isinstance(tool_call, dict):
+        raw_name = store.clean_text(tool_call.get("name"))
+        raw_args = tool_call.get("args")
+    else:
+        raw_name = store.clean_text(payload.get("tool_name"))
+        raw_args = payload.get("tool_input")
+    if raw_name is None:
+        return None
+    match = _TOOL_SUFFIX_RE.search(raw_name)
+    if match is None:
+        return None
+    tool = match.group(1)
+    args = raw_args if isinstance(raw_args, dict) else {}
+    if tool == "add":
+        return (tool, store.clean_text(args.get("title")) or "")
+    if tool == "resolve":
+        return (tool, store.clean_text(args.get("id")) or "")
+    return (tool, "")
 
 
 def handle_hook(payload: dict[str, object]) -> dict[str, object]:
     event = store.clean_text(payload.get("hookEventName")) or ""
     conversation_id = store.clean_text(payload.get("conversationId"))
     cwd = store.clean_text(payload.get("cwd"))
-    pane_id = store.clean_text(os.environ.get("HERDR_PANE_ID"))
+    pane_id = store.resolve_pane_for_conversation(
+        conversation_id,
+        env_pane=os.environ.get("HERDR_PANE_ID"),
+    )
 
     if event == "PreToolUse":
-        store.record_pane_session(pane_id, conversation_id, cwd)
+        if pane_id is not None:
+            store.record_pane_session(pane_id, conversation_id, cwd)
+        if conversation_id is not None:
+            call_info = _tool_call_name_and_key(payload)
+            if call_info is not None:
+                tool, match_key = call_info
+                store.record_pending_tool_call(
+                    tool,
+                    match_key,
+                    conversation_id=conversation_id,
+                    pane_id=pane_id,
+                    cwd=cwd,
+                )
         return {"decision": "allow"}
 
     if event == "SessionStart":
-        store.record_pane_session(pane_id, conversation_id, cwd)
+        if pane_id is not None:
+            store.record_pane_session(pane_id, conversation_id, cwd)
         return {}
 
     if event == "PreInvocation":
-        store.record_pane_session(pane_id, conversation_id, cwd)
+        if pane_id is not None:
+            store.record_pane_session(pane_id, conversation_id, cwd)
         answers = store.drain_pending_answers(conversation_id=conversation_id, pane_id=pane_id)
         if conversation_id is not None:
             # Antigravity wakes the agent as soon as a task ends, before the MCP server's next poll;
