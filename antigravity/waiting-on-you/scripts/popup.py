@@ -211,6 +211,23 @@ def _mouse_event_for_escape(seq: str | int | None) -> tuple[str, int, int] | Non
     return ("ignore", col, row)
 
 
+def _mouse_after_key_mouse(stdscr: curses.window, resume_ms: int) -> tuple[str, int, int] | None:
+    """On ncurses 6.4+ (e.g. Linux xterm-256color where kmous=\\E[<), keypad mode consumes \\x1b[< and returns
+    KEY_MOUSE while leaving the SGR parameters (Pb;Px;PyM/m) in the input buffer when curses.mousemask is unset.
+    Drain the SGR tail and parse it through _mouse_event_for_escape."""
+    seq = "[<"
+    while len(seq) < 32:
+        key = _key_within(stdscr, _ESC_FIRST_MS, resume_ms)
+        if not isinstance(key, str):
+            break
+        seq += key
+        if key in ("M", "m"):
+            return _mouse_event_for_escape(seq)
+        if key not in "0123456789;":
+            break
+    return None
+
+
 def _navigation_for_escape(seq: str | int | None) -> str | None:
     """The list/body action an escape sequence names: "up"/"down" for plain arrows (CSI or SS3),
     "scroll_up"/"scroll_down" for Shift+Up/Down, "pgup"/"pgdn" for PageUp/PageDown, None otherwise.
@@ -397,6 +414,9 @@ def _prompt_line(
             following = None
             if ch == curses.KEY_RESIZE:
                 continue
+            if ch == curses.KEY_MOUSE:
+                _mouse_after_key_mouse(stdscr, -1)
+                continue
             if ch in ("\n", "\r", curses.KEY_ENTER):
                 following = _key_within(stdscr, _BURST_MS, -1)
                 if following is None:
@@ -489,6 +509,9 @@ def _confirm(stdscr: curses.window, question: str) -> bool:
             stdscr.refresh()
             key = stdscr.getch()
             if key in (-1, curses.KEY_RESIZE):
+                continue
+            if key == curses.KEY_MOUSE:
+                _mouse_after_key_mouse(stdscr, -1)
                 continue
             if key == 27:
                 seq = _escape_sequence(stdscr, -1, first_ms=_BURST_MS)
@@ -1308,6 +1331,31 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         page_step = max(1, stdscr.getmaxyx()[0] - 8)
         half_page = max(1, page_step // 2)
 
+        def apply_mouse(mouse: tuple[str, int, int] | None) -> None:
+            nonlocal selected, scroll
+            if mouse is None or not items:
+                return
+            kind, _mcol, mrow = mouse
+            in_list = layout.get("list_start_y", 0) <= mrow < layout.get("list_end_y", 0)
+            if kind == "wheel_up":
+                if in_list and len(items) > 1:
+                    selected = max(0, selected - 1)
+                else:
+                    scroll = max(0, scroll - 3)
+            elif kind == "wheel_down":
+                if in_list and len(items) > 1:
+                    selected = min(len(items) - 1, selected + 1)
+                else:
+                    scroll += 3
+            elif kind == "click" and in_list:
+                clicked = layout.get("list_scroll_start", 0) + (mrow - layout.get("list_start_y", 0))
+                if 0 <= clicked < len(items):
+                    selected = clicked
+
+        if key == curses.KEY_MOUSE:
+            apply_mouse(_mouse_after_key_mouse(stdscr, 500))
+            continue
+
         if key == 27:
             seq = _escape_sequence(stdscr, 500, first_ms=_ESC_FIRST_MS)
             _key_log(f"esc seq={str(seq)[:80]!r}")
@@ -1318,22 +1366,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             elif items:
                 mouse = _mouse_event_for_escape(seq)
                 if mouse is not None:
-                    kind, _mcol, mrow = mouse
-                    in_list = layout.get("list_start_y", 0) <= mrow < layout.get("list_end_y", 0)
-                    if kind == "wheel_up":
-                        if in_list and len(items) > 1:
-                            selected = max(0, selected - 1)
-                        else:
-                            scroll = max(0, scroll - 3)
-                    elif kind == "wheel_down":
-                        if in_list and len(items) > 1:
-                            selected = min(len(items) - 1, selected + 1)
-                        else:
-                            scroll += 3
-                    elif kind == "click" and in_list:
-                        clicked = layout.get("list_scroll_start", 0) + (mrow - layout.get("list_start_y", 0))
-                        if 0 <= clicked < len(items):
-                            selected = clicked
+                    apply_mouse(mouse)
                     continue
                 action = _navigation_for_escape(seq)
                 _key_log(f"esc action={action!r}")
@@ -1467,6 +1500,14 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                     if pkey in (-1, curses.KEY_RESIZE):
                         continue
                     picker_flash = ""
+                    if pkey == curses.KEY_MOUSE:
+                        mouse = _mouse_after_key_mouse(stdscr, 500)
+                        if mouse is not None:
+                            if mouse[0] == "wheel_up":
+                                scroll = max(0, scroll - 3)
+                            elif mouse[0] == "wheel_down":
+                                scroll += 3
+                        continue
                     if pkey == 27:
                         seq = _escape_sequence(stdscr, 500, first_ms=_ESC_FIRST_MS)
                         if seq is None:

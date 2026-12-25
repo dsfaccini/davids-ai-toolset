@@ -2003,6 +2003,40 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertIn("[1] Approve B3", scroll_text)
         self.assertIn("\x1b[?1006l\x1b[?1000l", exit_text)
 
+    def test_tui_key_mouse_drains_sgr_tail_in_list_confirm_and_prompt(self) -> None:
+        # On Linux ncurses 6.4+ (kmous=\E[<), keypad mode returns KEY_MOUSE and leaves
+        # "65;15;12M" in the buffer. It must scroll in list view and drain cleanly in
+        # dismiss confirm and note prompt without leaking digits as option picks or note text.
+        detail = "\n".join(f"Row {i:02d}" for i in range(30))
+        item = store.add_item(
+            title="Linux KEY_MOUSE item",
+            detail=detail,
+            options=("Opt one", "Opt two"),
+            conversation_id="conv-key-mouse",
+        )
+        win = self._run_fake_tui(
+            [
+                *([curses.KEY_MOUSE] * 6),  # scroll down to options
+                ord("d"),
+                curses.KEY_MOUSE,  # wheel during confirm -> drained, stays on confirm
+                ord("n"),
+                ord("n"),  # open note prompt; wheel mid-typing must not inject "65;15;12M"
+                ord("q"),
+            ],
+            wch_events=[
+                *(list("65;15;12M") * 6),
+                *"65;15;12M",
+                *"hi",
+                curses.KEY_MOUSE,
+                *"65;15;12M",
+                *"!",
+                "\r",
+            ],
+        )
+        self.assertIn("[1] Opt one", "\n".join(win.texts))
+        self.assertEqual(store.load_drafts(), {item.id: (("hi!",), ())})
+        self.assertEqual([i.id for i in store.list_items(all_panes=True)], [item.id])
+
 
 if __name__ == "__main__":
     unittest.main()
