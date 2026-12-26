@@ -1096,21 +1096,23 @@ def _agy_screen_idle(pane_id: str) -> bool:
     """True when an Antigravity pane's main loop sits idle at an empty composer.
 
     herdr reports `working` while an Antigravity background subagent runs even though the main agent is
-    idle at `>` and will not fire PreInvocation/Stop hooks until prompted. Antigravity hides `? for
-    shortcuts` both while its main turn runs (`esc to cancel`) and while the user has unsent text in
-    the composer, so requiring `? for shortcuts` below a horizontal rule (with no `esc to cancel`)
-    distinguishes an idle main loop from both an active turn and a user draft.
+    idle at `>` and will not fire PreInvocation/Stop hooks until prompted, and reports `idle`/`done`
+    even when the user has unsent text in the composer. Antigravity hides `? for shortcuts` below the
+    bottom horizontal rule both while its main turn runs (`esc to cancel`) and while the composer holds
+    a draft, so requiring `? for shortcuts` directly under the last horizontal rule (with no `esc to
+    cancel` below it) distinguishes an idle empty composer from both an active turn and a user draft.
     """
     screen = _herdr_pane_screen(pane_id)
     if not screen:
         return False
-    tail = [line.strip() for line in screen.splitlines() if line.strip()][-10:]
-    if any(line.startswith("esc to cancel") for line in tail):
+    tail = [line.strip() for line in screen.splitlines() if line.strip()][-12:]
+    last_rule = max((idx for idx, line in enumerate(tail) if line.startswith("─" * 10)), default=-1)
+    if last_rule < 0 or last_rule + 1 >= len(tail):
         return False
-    for idx, line in enumerate(tail):
-        if line.startswith("? for shortcuts") and idx > 0 and tail[idx - 1].startswith("─" * 10):
-            return True
-    return False
+    footer = tail[last_rule + 1 :]
+    if any(line.startswith("esc to cancel") for line in footer):
+        return False
+    return footer[0].startswith("? for shortcuts")
 
 
 def idle_wake_kind(pane_id: str | None) -> str | None:
@@ -1118,9 +1120,10 @@ def idle_wake_kind(pane_id: str | None) -> str | None:
 
     Pax is absent on purpose: its plugin already wakes it natively (`host.send_input` when idle), and a
     typed prompt would lose its native image delivery. In herdr, `done` is an unfocused pane whose turn
-    finished (still live at its prompt), so both `idle` and `done` are wakeable. An Antigravity pane
-    reporting `working` is also wakeable when its visible footer shows the main loop is idle at an empty
-    composer (only background subagents running).
+    finished (still live at its prompt), so both `idle` and `done` are wakeable. Antigravity has no
+    non-terminal receiver and wakes by typing into its composer, so every wakeable Antigravity status
+    (`idle`, `done`, or `working` with only background subagents running) requires the visible footer to
+    show an idle empty composer (`_agy_screen_idle`); a user draft keeps the answer queued.
     """
     if pane_id is None:
         return None
@@ -1131,9 +1134,11 @@ def idle_wake_kind(pane_id: str | None) -> str | None:
     if kind not in _WAKE_RECEIVER_KINDS and kind not in ("agy", "muse"):
         return None
     status = clean_text(agent.get("agent_status"))
+    if kind == "agy":
+        if status in _WAKE_SETTLED_STATUSES or status == "working":
+            return kind if _agy_screen_idle(pane_id) else None
+        return None
     if status in _WAKE_SETTLED_STATUSES:
-        return kind
-    if kind == "agy" and status == "working" and _agy_screen_idle(pane_id):
         return kind
     return None
 

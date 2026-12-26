@@ -357,8 +357,20 @@ class WaitingOnYouTest(unittest.TestCase):
         os.environ.pop("WAITING_ON_YOU_SKIP_HERDR", None)
         return self.tmp / "send.log"
 
+    _AGY_EMPTY_SCREEN = (
+        "Done.\n"
+        + "─" * 40
+        + "\n>\n"
+        + "─" * 40
+        + "\n? for shortcuts                          auto · Gemini Neon · high\n"
+        + "  📁 ~/project  |  🤖 Gemini Neon (High)\n"
+    )
+
     def test_idle_agy_agent_is_handed_the_answer(self) -> None:
-        log = self._wake_fakes({"agent": "agy", "agent_status": "idle", "pane_id": "w1:p1"})
+        log = self._wake_fakes(
+            {"agent": "agy", "agent_status": "idle", "pane_id": "w1:p1"},
+            screen=self._AGY_EMPTY_SCREEN,
+        )
         item = store.add_item(title="Plug in", conversation_id="conv-wake")
         _target, _message, mode = store.answer_item(item.id)
         self.assertEqual(mode, "sent")
@@ -368,9 +380,56 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertIn("w1:p1", sent)
         self.assertIn("marked done", sent)
 
+    def test_idle_or_done_agy_with_draft_keeps_the_queue(self) -> None:
+        draft_screen = (
+            "Done.\n"
+            + "─" * 40
+            + "\n> half-typed user draft\n"
+            + "─" * 40
+            + "\n                                         auto · Gemini Neon · high\n"
+            + "  📁 ~/project  |  🤖 Gemini Neon (High)\n"
+        )
+        for status in ("idle", "done"):
+            log = self._wake_fakes(
+                {"agent": "agy", "agent_status": status, "pane_id": "w1:p1"},
+                screen=draft_screen,
+            )
+            item = store.add_item(title=f"Draft {status}", conversation_id=f"conv-draft-{status}")
+            _target, _message, mode = store.answer_item(item.id)
+            self.assertEqual(mode, "queued")
+            self.assertFalse(log.exists())
+            self.assertEqual(len(store.drain_pending_answers(conversation_id=f"conv-draft-{status}")), 1)
+
+        prose_rule_above_draft = (
+            "─" * 40
+            + "\n? for shortcuts\n"
+            + "─" * 40
+            + "\n> half-typed user draft\n"
+            + "─" * 40
+            + "\n                                         auto · Gemini Neon · high\n"
+        )
+        log_prose = self._wake_fakes(
+            {"agent": "agy", "agent_status": "idle", "pane_id": "w1:p1"},
+            screen=prose_rule_above_draft,
+        )
+        item_prose = store.add_item(title="Prose above draft", conversation_id="conv-prose-draft")
+        _target, _message, mode_prose = store.answer_item(item_prose.id)
+        self.assertEqual(mode_prose, "queued")
+        self.assertFalse(log_prose.exists())
+
+        # Unreadable / empty screen fails closed and queues rather than typing blindly.
+        log_empty = self._wake_fakes({"agent": "agy", "agent_status": "idle", "pane_id": "w1:p1"})
+        item_empty = store.add_item(title="No screen", conversation_id="conv-no-screen")
+        _target, _message, mode_empty = store.answer_item(item_empty.id)
+        self.assertEqual(mode_empty, "queued")
+        self.assertFalse(log_empty.exists())
+
     def test_done_agent_is_handed_the_answer(self) -> None:
         # In herdr, `done` means an unfocused pane finished its turn and is still live at its prompt.
-        log = self._wake_fakes({"agent": "agy", "agent_status": "done", "pane_id": "w1:p1"})
+        log = self._wake_fakes(
+            {"agent": "agy", "agent_status": "done", "pane_id": "w1:p1"},
+            screen=self._AGY_EMPTY_SCREEN,
+        )
         item = store.add_item(title="Approve deploy", conversation_id="conv-done-agy")
         _target, _message, mode = store.answer_item(item.id)
         self.assertEqual(mode, "sent")
@@ -467,6 +526,7 @@ class WaitingOnYouTest(unittest.TestCase):
             {"agent": "agy", "agent_status": "idle", "pane_id": "w1:p1"},
             send_exit=1,
             send_err="herdr-send: w1:p1 is blocked on a dialog",
+            screen=self._AGY_EMPTY_SCREEN,
         )
         item = store.add_item(title="Plug in", conversation_id="conv-wake")
         _target, message, mode = store.answer_item(item.id)
