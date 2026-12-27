@@ -636,12 +636,16 @@ def pop_pending_tool_call(tool: str, match_key: str) -> PendingToolCall | None:
     return matched
 
 
+_SHARED_STORE_AGENT_KINDS = frozenset({"agy", "codex", "muse", "pax"})
+
+
 def record_pane_session(
     pane_id: str | None,
     conversation_id: str | None,
     cwd: str | None,
 ) -> int:
     """Record active session for pane_id and return current open count for this session/pane."""
+    old_panes_to_sync: dict[str, int] = {}
     with _locked_state() as (path, state):
         if pane_id is not None:
             entry = dict(state.pane_sessions.get(pane_id, {}))
@@ -652,15 +656,35 @@ def record_pane_session(
             if entry:
                 state.pane_sessions[pane_id] = entry
         if pane_id is not None and conversation_id is not None:
-            state.items = [
-                replace(item, pane_id=pane_id)
-                if item.conversation_id == conversation_id and item.pane_id != pane_id
-                else item
-                for item in state.items
+            migrated_from: set[str] = set()
+            updated_items: list[WaitingItem] = []
+            for item in state.items:
+                if item.conversation_id == conversation_id and item.pane_id != pane_id:
+                    if item.pane_id is not None:
+                        migrated_from.add(item.pane_id)
+                    updated_items.append(replace(item, pane_id=pane_id))
+                else:
+                    updated_items.append(item)
+            state.items = updated_items
+            state.pending_answers = [
+                replace(ans, pane_id=pane_id)
+                if ans.conversation_id == conversation_id and ans.pane_id != pane_id
+                else ans
+                for ans in state.pending_answers
             ]
+            state.pending_notices = [
+                replace(notice, pane_id=pane_id)
+                if notice.conversation_id == conversation_id and notice.pane_id != pane_id
+                else notice
+                for notice in state.pending_notices
+            ]
+            for old_pane in migrated_from:
+                old_panes_to_sync[old_pane] = count_for_pane(state.items, old_pane)
         _stop_orphaned_watches(state, time.time())
         _save_unlocked(path, state)
         open_count = count_for_pane(state.items, pane_id) if pane_id is not None else 0
+    for old_pane, old_count in old_panes_to_sync.items():
+        sync_herdr_pane(old_pane, old_count)
     sync_herdr_pane(pane_id, open_count)
     return open_count
 
@@ -978,16 +1002,54 @@ def _herdr_live_agents() -> list[dict[str, object]]:
     return [agent for agent in agents if isinstance(agent, dict)]
 
 
+def _agent_session_value(agent: dict[str, object]) -> str | None:
+    session = agent.get("agent_session")
+    return clean_text(session.get("value")) if isinstance(session, dict) else None
+
+
+def _agent_woy_badge(agent: dict[str, object]) -> int:
+    tokens = agent.get("tokens")
+    if isinstance(tokens, dict):
+        raw_tok = tokens.get(HERDR_TOKEN)
+        if isinstance(raw_tok, str) and raw_tok.isdigit():
+            return int(raw_tok)
+        if isinstance(raw_tok, int) and not isinstance(raw_tok, bool):
+            return raw_tok
+    raw_cnt = agent.get("waiting_on_you_count")
+    if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool):
+        return raw_cnt
+    return 0
+
+
+def live_herdr_pane_ids(live_agents: list[dict[str, object]] | None = None) -> set[str]:
+    agents = _herdr_live_agents() if live_agents is None else live_agents
+    out: set[str] = set()
+    for agent in agents:
+        agent_pane = clean_text(agent.get("pane_id"))
+        if agent_pane is not None:
+            out.add(agent_pane)
+    return out
+
+
 def resolve_pane_for_conversation(
     conversation_id: str | None,
     *,
     env_pane: str | None = None,
+    live_agents: list[dict[str, object]] | None = None,
 ) -> str | None:
-    """Resolve the herdr pane hosting `conversation_id`, guarding against a shared `agy server`
-    inheriting another pane's `HERDR_PANE_ID` (even when herdr's own session hook was poisoned by
-    that inherited `HERDR_PANE_ID`)."""
+    """Resolve the live herdr pane hosting `conversation_id`, guarding against both:
+    - a shared `agy server` inheriting another pane's `HERDR_PANE_ID` (and poisoning herdr's
+      `agent_session` on that server pane), and
+    - a moved pane whose shell still carries its pre-move (now-dead) `HERDR_PANE_ID`."""
     conv = clean_text(conversation_id)
     pane = clean_text(env_pane)
+    agents = _herdr_live_agents() if live_agents is None else live_agents
+    live_pane_ids = live_herdr_pane_ids(agents)
+
+    # A moved pane keeps its pre-move HERDR_PANE_ID in the shell env forever; discard it once dead.
+    if pane is not None and live_pane_ids and pane not in live_pane_ids:
+        pane = None
+
     if conv is None:
         return pane
 
@@ -999,7 +1061,18 @@ def resolve_pane_for_conversation(
         for pane_key, entry in sessions.items()
         if clean_text(entry.get("conversationId")) == conv
     ]
-    if pane is not None and pane in matched_recorded:
+    live_matched_recorded = (
+        [pane_key for pane_key in matched_recorded if pane_key in live_pane_ids]
+        if live_pane_ids
+        else list(matched_recorded)
+    )
+    dead_matched_recorded = (
+        [pane_key for pane_key in matched_recorded if pane_key not in live_pane_ids]
+        if live_pane_ids
+        else []
+    )
+
+    if pane is not None and pane in live_matched_recorded:
         return pane
 
     # Client-side statusline renders run in each real pane and record pane_sessions, whereas a
@@ -1010,31 +1083,28 @@ def resolve_pane_for_conversation(
         if recorded_conv is not None and recorded_conv != conv:
             pane = None
 
-    live_agents = _herdr_live_agents()
-    live_pane_ids: set[str] = set()
-    for agent in live_agents:
-        agent_pane = clean_text(agent.get("pane_id"))
-        if agent_pane is not None:
-            live_pane_ids.add(agent_pane)
+    if live_matched_recorded:
+        return live_matched_recorded[-1]
 
-    if matched_recorded:
-        if live_pane_ids:
-            for pane_key in reversed(matched_recorded):
-                if pane_key in live_pane_ids:
-                    return pane_key
-        return matched_recorded[-1]
-
-    for agent in live_agents:
+    # Pass 1: trust a live agent whose session matches `conv` when no conflicting conversation is
+    # recorded on that pane.
+    moved_candidate: str | None = None
+    for agent in agents:
         agent_pane = clean_text(agent.get("pane_id"))
         if agent_pane is None:
             continue
-        recorded_for_agent = clean_text(sessions.get(agent_pane, {}).get("conversationId"))
-        if recorded_for_agent is not None and recorded_for_agent != conv:
+        if _agent_session_value(agent) != conv:
             continue
-        session = agent.get("agent_session")
-        session_val = clean_text(session.get("value")) if isinstance(session, dict) else None
-        if session_val == conv:
+        recorded_for_agent = clean_text(sessions.get(agent_pane, {}).get("conversationId"))
+        if recorded_for_agent is None or recorded_for_agent == conv:
             return agent_pane
+        # Pass 2 candidate: pane moved onto a recycled pane ID whose paneSessions still holds an
+        # old conversation. Only accept when `conv` previously lived on a now-dead pane.
+        if dead_matched_recorded and moved_candidate is None:
+            moved_candidate = agent_pane
+
+    if moved_candidate is not None:
+        return moved_candidate
 
     if pane is not None:
         live_conv = live_pane_conversation(pane)
@@ -1043,6 +1113,151 @@ def resolve_pane_for_conversation(
         return pane
 
     return None
+
+
+def resolve_client_pane(
+    conversation_id: str | None,
+    *,
+    env_pane: str | None = None,
+) -> str | None:
+    """Resolve the herdr pane for a client-side process (such as `statusline.py`) running directly
+    in the user's terminal. A live `env_pane` is authoritative even after `/clear` or `/resume`;
+    only a dead `env_pane` (from a pane move) falls back to live conversation lookup."""
+    pane = clean_text(env_pane)
+    conv = clean_text(conversation_id)
+    live_agents = _herdr_live_agents()
+    live_pane_ids = live_herdr_pane_ids(live_agents)
+    if pane is not None:
+        if not live_pane_ids or pane in live_pane_ids:
+            return pane
+    return resolve_pane_for_conversation(conv, env_pane=None, live_agents=live_agents)
+
+
+def reconcile_herdr_state(
+    live_agents: list[dict[str, object]] | None = None,
+) -> dict[str, int]:
+    """Reconcile stored pane bindings and herdr `waiting_on_you` badges against live herdr panes:
+    - prune dead `paneSessions` entries so pre-move pane IDs cannot shadow live conversations,
+    - migrate open items, pending answers, and pending notices onto a moved conversation's live pane,
+    - clear or update drifted `waiting_on_you` badges on shared-store panes."""
+    agents = _herdr_live_agents() if live_agents is None else live_agents
+    live_pane_ids = live_herdr_pane_ids(agents)
+    if not live_pane_ids:
+        return {"pruned_sessions": 0, "migrated_items": 0, "synced_panes": 0}
+
+    agent_by_pane: dict[str, dict[str, object]] = {}
+    for agent in agents:
+        agent_pane = clean_text(agent.get("pane_id"))
+        if agent_pane is not None:
+            agent_by_pane[agent_pane] = agent
+
+    pruned_sessions = 0
+    migrated_items = 0
+    with _locked_state() as (path, state):
+        changed = False
+        dead_convs: set[str] = set()
+        live_sessions: dict[str, dict[str, str]] = {}
+        for pane_key, entry in state.pane_sessions.items():
+            if pane_key in live_pane_ids:
+                live_sessions[pane_key] = entry
+            else:
+                pruned_sessions += 1
+                dead_conv = clean_text(entry.get("conversationId"))
+                if dead_conv is not None:
+                    dead_convs.add(dead_conv)
+        if pruned_sessions > 0:
+            state.pane_sessions = live_sessions
+            changed = True
+
+        dead_item_convs = {
+            item.conversation_id
+            for item in state.items
+            if item.conversation_id is not None
+            and (item.pane_id is None or item.pane_id not in live_pane_ids)
+        }
+        moved_convs = dead_convs | dead_item_convs
+
+        conv_to_live_pane: dict[str, str] = {}
+        for pane_key, entry in state.pane_sessions.items():
+            rec_conv = clean_text(entry.get("conversationId"))
+            if rec_conv is not None:
+                conv_to_live_pane[rec_conv] = pane_key
+
+        for pane_key, agent in agent_by_pane.items():
+            live_conv = _agent_session_value(agent)
+            if live_conv is None:
+                continue
+            existing_owner = conv_to_live_pane.get(live_conv)
+            if existing_owner is not None and existing_owner != pane_key:
+                # Another live pane already owns `live_conv` (shared-server poisoning).
+                continue
+            rec_on_pane = clean_text(state.pane_sessions.get(pane_key, {}).get("conversationId"))
+            if rec_on_pane is not None and rec_on_pane != live_conv and live_conv not in moved_convs:
+                continue
+            conv_to_live_pane[live_conv] = pane_key
+            if rec_on_pane != live_conv:
+                new_entry = dict(state.pane_sessions.get(pane_key, {}))
+                new_entry["conversationId"] = live_conv
+                agent_cwd = clean_text(agent.get("cwd"))
+                if agent_cwd is not None:
+                    new_entry["cwd"] = agent_cwd
+                state.pane_sessions[pane_key] = new_entry
+                changed = True
+
+        updated_items: list[WaitingItem] = []
+        for item in state.items:
+            target_pane = conv_to_live_pane.get(item.conversation_id) if item.conversation_id else None
+            if target_pane is not None and item.pane_id != target_pane:
+                updated_items.append(replace(item, pane_id=target_pane))
+                migrated_items += 1
+                changed = True
+            else:
+                updated_items.append(item)
+        state.items = updated_items
+
+        updated_answers: list[PendingAnswer] = []
+        for ans in state.pending_answers:
+            target_pane = conv_to_live_pane.get(ans.conversation_id) if ans.conversation_id else None
+            if target_pane is not None and ans.pane_id != target_pane:
+                updated_answers.append(replace(ans, pane_id=target_pane))
+                changed = True
+            else:
+                updated_answers.append(ans)
+        state.pending_answers = updated_answers
+
+        updated_notices: list[PendingNotice] = []
+        for notice in state.pending_notices:
+            target_pane = conv_to_live_pane.get(notice.conversation_id) if notice.conversation_id else None
+            if target_pane is not None and notice.pane_id != target_pane:
+                updated_notices.append(replace(notice, pane_id=target_pane))
+                changed = True
+            else:
+                updated_notices.append(notice)
+        state.pending_notices = updated_notices
+
+        if changed:
+            _save_unlocked(path, state)
+
+        desired_counts = {pane_key: count_for_pane(state.items, pane_key) for pane_key in live_pane_ids}
+
+    synced_panes = 0
+    for pane_key, desired in desired_counts.items():
+        agent = agent_by_pane.get(pane_key, {})
+        kind = clean_text(agent.get("agent"))
+        current_badge = _agent_woy_badge(agent)
+        if desired == current_badge:
+            continue
+        # Never clear a non-shared-store harness's badge (e.g. Claude Code has its own store).
+        if desired == 0 and kind is not None and kind not in _SHARED_STORE_AGENT_KINDS:
+            continue
+        sync_herdr_pane(pane_key, desired)
+        synced_panes += 1
+
+    return {
+        "pruned_sessions": pruned_sessions,
+        "migrated_items": migrated_items,
+        "synced_panes": synced_panes,
+    }
 
 
 def live_pane_conversation(pane_id: str) -> str | None:
@@ -1058,12 +1273,15 @@ def _herdr_pane_conversation_id(pane_id: str) -> str | None:
     recorded = clean_text(sessions.get(pane_id, {}).get("conversationId"))
     if conv_id is not None:
         if recorded is not None and recorded != conv_id:
-            owned_elsewhere = any(
-                other_pane != pane_id and clean_text(entry.get("conversationId")) == conv_id
+            other_owners = [
+                other_pane
                 for other_pane, entry in sessions.items()
-            )
-            if owned_elsewhere:
-                return recorded
+                if other_pane != pane_id and clean_text(entry.get("conversationId")) == conv_id
+            ]
+            if other_owners:
+                live_pane_ids = live_herdr_pane_ids()
+                if any(not live_pane_ids or other_pane in live_pane_ids for other_pane in other_owners):
+                    return recorded
         return conv_id
     return recorded
 

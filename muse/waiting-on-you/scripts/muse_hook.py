@@ -37,24 +37,10 @@ def pane_from_agent_list(agents: object, session_id: str) -> str | None:
 
 def pane_for_session(session_id: str | None) -> str | None:
     env_pane = store.clean_text(os.environ.get("HERDR_PANE_ID"))
-    if env_pane is not None:
-        return env_pane
-    if session_id is None:
-        return None
-    if session_id in _PANE_CACHE:
-        return _PANE_CACHE[session_id]
-    pane: str | None = None
-    try:
-        proc = subprocess.run(
-            ["herdr", "agent", "list"], capture_output=True, text=True, timeout=5
-        )
-        data = json.loads(proc.stdout)
-        agents = data.get("result", {}).get("agents") if isinstance(data, dict) else None
-        pane = pane_from_agent_list(agents, session_id)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pane = None
-    _PANE_CACHE[session_id] = pane
-    return pane
+    resolved = store.resolve_pane_for_conversation(session_id, env_pane=env_pane)
+    if resolved is not None:
+        return resolved
+    return None
 
 
 def handle_hook(payload: dict[str, object]) -> dict[str, object]:

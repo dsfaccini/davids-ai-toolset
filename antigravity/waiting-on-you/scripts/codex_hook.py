@@ -31,7 +31,8 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
         arguments = payload.get("tool_input")
         if not isinstance(arguments, dict):
             return {}
-        pane = store.clean_text(os.environ.get("HERDR_PANE_ID"))
+        env_pane = store.clean_text(os.environ.get("HERDR_PANE_ID"))
+        pane = store.resolve_pane_for_conversation(thread, env_pane=env_pane)
         if pane is not None and store.live_pane_conversation(pane) != thread:
             # A shared app server can inherit another terminal's environment.
             pane = None

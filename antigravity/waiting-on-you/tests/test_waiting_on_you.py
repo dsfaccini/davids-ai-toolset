@@ -2295,6 +2295,148 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertNotIn("isError", mcp_server.handle_tool_call("resolve", {"id": item.id}))
         self.assertEqual(store.list_items(all_panes=True), [])
 
+    def test_moved_pane_resolves_reconciles_and_never_re_poisons_state(self) -> None:
+        # Before the move, conv-moved lived on w3P:p11 and created an open item.
+        store.record_pane_session("w3P:p11", "conv-moved", "/tmp/plaine")
+        moved_item = store.add_item(
+            title="Prune unused web deps",
+            pane_id="w3P:p11",
+            conversation_id="conv-moved",
+            cwd="/tmp/plaine",
+            use_environment=False,
+        )
+        # Meanwhile w5F:p4 previously hosted an older conversation, and w12:p9 is a dead pane.
+        store.record_pane_session("w5F:p4", "conv-older", "/tmp/plaine")
+        store.record_pane_session("w12:p9", "conv-dead", "/tmp/old")
+        # Also include a Claude pane with its own badge (must never be cleared by shared-store reconcile)
+        # and an agy pane with a ghost badge (must be cleared).
+        live_agents = [
+            {
+                "pane_id": "w5F:p4",
+                "agent": "agy",
+                "agent_session": {"value": "conv-moved"},
+                "cwd": "/tmp/plaine",
+                "tokens": {"waiting_on_you": "1"},
+            },
+            {
+                "pane_id": "w9:p1",
+                "agent": "agy",
+                "agent_session": {"value": "conv-ghost"},
+                "tokens": {"waiting_on_you": "2"},
+            },
+            {
+                "pane_id": "w9:p2",
+                "agent": "claude",
+                "agent_session": {"value": "conv-claude"},
+                "tokens": {"waiting_on_you": "1"},
+            },
+        ]
+
+        # Shell in the moved pane still carries its pre-move dead HERDR_PANE_ID=w3P:p11.
+        os.environ["HERDR_PANE_ID"] = "w3P:p11"
+        with (
+            mock.patch.object(store, "_herdr_live_agents", return_value=live_agents),
+            mock.patch.object(store, "live_pane_conversation", return_value="conv-moved"),
+        ):
+            # Dead pre-move pane must not win over the live pane or steal conv-moved in popup lookup.
+            self.assertEqual(
+                store.resolve_pane_for_conversation("conv-moved", env_pane="w3P:p11"),
+                "w5F:p4",
+            )
+            self.assertEqual(store._herdr_pane_conversation_id("w5F:p4"), "conv-moved")
+
+            # Statusline render in the moved pane resolves to w5F:p4 and migrates the item, never re-adding w3P:p11.
+            line = statusline.render_statusline({"conversation_id": "conv-moved", "cwd": "/tmp/plaine"})
+            self.assertIn("Prune unused web deps", line)
+            [after_sl] = store.list_items(all_panes=True)
+            self.assertEqual(after_sl.id, moved_item.id)
+            self.assertEqual(after_sl.pane_id, "w5F:p4")
+
+        # Reset item back to dead w3P:p11 and test full reconcile_herdr_state() directly.
+        store.record_pane_session("w3P:p11", "conv-moved", "/tmp/plaine")
+        store.record_pane_session("w5F:p4", "conv-older", "/tmp/plaine")
+        synced: list[tuple[str | None, int]] = []
+        with (
+            mock.patch.object(store, "_herdr_live_agents", return_value=live_agents),
+            mock.patch.object(store, "sync_herdr_pane", side_effect=lambda p, c: synced.append((p, c))),
+        ):
+            stats = store.reconcile_herdr_state()
+        self.assertEqual(stats["pruned_sessions"], 2)  # w3P:p11 and w12:p9
+        self.assertEqual(stats["migrated_items"], 1)
+        self.assertEqual(stats["synced_panes"], 1)  # w9:p1 ghost cleared; w5F:p4 already 1; claude untouched
+        self.assertEqual(synced, [("w9:p1", 0)])
+
+        raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertNotIn("w3P:p11", raw["paneSessions"])
+        self.assertNotIn("w12:p9", raw["paneSessions"])
+        self.assertEqual(raw["paneSessions"]["w5F:p4"]["conversationId"], "conv-moved")
+        [reconciled] = store.list_items(all_panes=True)
+        self.assertEqual(reconciled.pane_id, "w5F:p4")
+
+    def test_tui_all_panes_cycles_live_then_closed_detached(self) -> None:
+        live_item = store.add_item(
+            title="Live pane ask",
+            pane_id="w2:p1",
+            conversation_id="conv-live",
+            use_environment=False,
+        )
+        detached_item = store.add_item(
+            title="Detached old ask",
+            pane_id=None,
+            conversation_id="conv-detached",
+            use_environment=False,
+        )
+        closed_item = store.add_item(
+            title="Closed pane ask",
+            pane_id="w9:p9",
+            conversation_id="conv-closed",
+            use_environment=False,
+        )
+        live_agents = [
+            {"pane_id": "w1:p1", "agent": "agy", "agent_session": {"value": "conv-here"}},
+            {"pane_id": "w2:p1", "agent": "agy", "agent_session": {"value": "conv-live"}},
+        ]
+        snapshots: list[str] = []
+
+        class RecordingWindow(_FakeWindow):
+            def erase(self) -> None:
+                self.texts.clear()
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return (24, 100)
+
+            def refresh(self) -> None:
+                snapshots.append("\n".join(self.texts))
+
+        # Press 'a' (pane -> live), 'a' (live -> all incl. closed/detached), 'a' (all -> pane), 'q' (quit).
+        win = RecordingWindow([ord("a"), ord("a"), ord("a"), ord("q")])
+        with (
+            mock.patch.object(curses, "curs_set"),
+            mock.patch.object(curses, "use_default_colors"),
+            mock.patch.object(curses, "has_colors", return_value=False),
+            mock.patch.object(curses, "color_pair", return_value=0),
+            mock.patch.object(store, "_herdr_live_agents", return_value=live_agents),
+            mock.patch.object(store, "current_herdr_pane", return_value=("w1:p1", "conv-here")),
+        ):
+            popup._run_tui(win, initial_all=False)  # type: ignore[arg-type]
+
+        # Frame 0: empty current pane with live + closed/detached hint.
+        self.assertIn("1 open in live panes (+2 closed/detached)", snapshots[0])
+        # Frame 1 (1st 'a'): All live panes — shows live_item ONLY, hides detached/closed.
+        self.assertIn("All live panes", snapshots[1])
+        self.assertIn(live_item.title, snapshots[1])
+        self.assertNotIn(detached_item.title, snapshots[1])
+        self.assertNotIn(closed_item.title, snapshots[1])
+        # Frame 2 (2nd 'a'): All incl. closed/detached — shows all three with tags.
+        self.assertIn("All panes incl. closed/detached", snapshots[2])
+        self.assertIn(live_item.title, snapshots[2])
+        self.assertIn(detached_item.title, snapshots[2])
+        self.assertIn("[detached]", snapshots[2])
+        self.assertIn(closed_item.title, snapshots[2])
+        self.assertIn("[closed pane]", snapshots[2])
+        # Frame 3 (3rd 'a'): back to current pane.
+        self.assertIn("Pane w1:p1", snapshots[3])
+
 
 if __name__ == "__main__":
     unittest.main()

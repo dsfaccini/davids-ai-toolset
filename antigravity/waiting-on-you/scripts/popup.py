@@ -901,6 +901,8 @@ def _draw_tui(
     note_pick_idx: int | None = None,
     link_spans_out: list[tuple[int, int, str, str, int]] | None = None,
     layout_out: dict[str, int] | None = None,
+    scope_label: str | None = None,
+    live_pane_ids: set[str] | None = None,
 ) -> int:
     stdscr.erase()
     height, width = stdscr.getmaxyx()
@@ -909,7 +911,11 @@ def _draw_tui(
         stdscr.refresh()
         return scroll
 
-    scope = "All panes" if show_all else (f"Pane {pane_id}" if pane_id else "Current session")
+    scope = (
+        scope_label
+        if scope_label is not None
+        else ("All panes" if show_all else (f"Pane {pane_id}" if pane_id else "Current session"))
+    )
     header = f" {store.TITLE} · {scope} ({len(items)} open) "
     try:
         stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
@@ -938,6 +944,11 @@ def _draw_tui(
         marker = "▸ " if idx == selected else "  "
         pane_tag = f" ({item.pane_id})" if show_all and item.pane_id else ""
         badges: list[str] = []
+        if show_all and live_pane_ids:
+            if item.pane_id is None:
+                badges.append("detached")
+            elif item.pane_id not in live_pane_ids:
+                badges.append("closed pane")
         if item.markdown or (item.detail is not None and _md_looks_like(item.detail)):
             badges.append("md")
         item_notes = notes.get(item.id)
@@ -1265,8 +1276,20 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         curses.init_pair(2, curses.COLOR_CYAN, -1)
     stdscr.timeout(500)
 
+    live_agents = store._herdr_live_agents()
+    store.reconcile_herdr_state(live_agents)
+    live_pane_ids = store.live_herdr_pane_ids(live_agents)
+
     pane_id, conv_id = store.current_herdr_pane()
-    show_all = initial_all or (pane_id is None and conv_id is None)
+    if initial_all or (pane_id is None and conv_id is None):
+        if live_pane_ids:
+            all_initial = store.list_items(all_panes=True)
+            has_live_initial = any(it.pane_id is not None and it.pane_id in live_pane_ids for it in all_initial)
+            scope_mode = "live" if has_live_initial or not all_initial else "all"
+        else:
+            scope_mode = "all"
+    else:
+        scope_mode = "pane"
     selected = 0
     saved = store.load_drafts()
     notes: dict[str, list[str]] = {
@@ -1289,20 +1312,43 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
     saved_drafts = draft_snapshot()
 
     while True:
-        items = store.list_items(
-            pane_id=pane_id,
-            conversation_id=conv_id,
-            all_panes=show_all,
-        )
+        orphaned_count = 0
+        if scope_mode == "pane":
+            items = store.list_items(
+                pane_id=pane_id,
+                conversation_id=conv_id,
+                all_panes=False,
+            )
+        else:
+            all_items = store.list_items(all_panes=True)
+            if scope_mode == "live" and live_pane_ids:
+                items = [it for it in all_items if it.pane_id is not None and it.pane_id in live_pane_ids]
+                orphaned_count = len(all_items) - len(items)
+            else:
+                items = all_items
+                if live_pane_ids:
+                    orphaned_count = sum(
+                        1 for it in all_items if it.pane_id is None or it.pane_id not in live_pane_ids
+                    )
         if items:
             had_items = True
         elif had_items:
             _key_log("items empty after had_items -> exit")
             return
-        if not show_all and not items:
+        if scope_mode == "pane" and not items:
             all_items = store.list_items(all_panes=True)
             if all_items and not flash:
-                flash = f"{len(all_items)} item(s) in other panes — press [a] to show all."
+                if live_pane_ids:
+                    live_other = [it for it in all_items if it.pane_id is not None and it.pane_id in live_pane_ids]
+                    orphaned_other = len(all_items) - len(live_other)
+                    if live_other and orphaned_other:
+                        flash = f"{len(live_other)} open in live panes (+{orphaned_other} closed/detached) — press [a]."
+                    elif live_other:
+                        flash = f"{len(live_other)} item(s) in other live panes — press [a] to show all."
+                    else:
+                        flash = f"{orphaned_other} item(s) from closed/detached sessions — press [a] to show."
+                else:
+                    flash = f"{len(all_items)} item(s) in other panes — press [a] to show all."
         if selected >= len(items):
             selected = max(0, len(items) - 1)
 
@@ -1317,6 +1363,16 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             scroll = 0
             scroll_id = items[selected].id
         layout: dict[str, int] = {}
+        show_all = scope_mode != "pane"
+        scope_label: str | None = None
+        if scope_mode == "live":
+            scope_label = (
+                f"All live panes · +{orphaned_count} closed/detached [a]"
+                if orphaned_count
+                else "All live panes"
+            )
+        elif scope_mode == "all" and live_pane_ids:
+            scope_label = "All panes incl. closed/detached"
         scroll = _draw_tui(
             stdscr,
             items,
@@ -1328,6 +1384,8 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             flash=flash,
             scroll=scroll,
             layout_out=layout,
+            scope_label=scope_label,
+            live_pane_ids=live_pane_ids,
         )
 
         key = stdscr.getch()
@@ -1400,7 +1458,18 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         if key == ord("q"):
             return
         if key == ord("a"):
-            show_all = not show_all
+            if not live_pane_ids:
+                scope_mode = "all" if scope_mode == "pane" else "pane"
+            else:
+                all_now = store.list_items(all_panes=True)
+                has_live = any(it.pane_id is not None and it.pane_id in live_pane_ids for it in all_now)
+                has_orphaned = any(it.pane_id is None or it.pane_id not in live_pane_ids for it in all_now)
+                if scope_mode == "pane":
+                    scope_mode = "live" if has_live or not has_orphaned else "all"
+                elif scope_mode == "live":
+                    scope_mode = "all" if has_orphaned else "pane"
+                else:
+                    scope_mode = "pane"
             selected = 0
             had_items = False
             scroll = 0
@@ -1718,9 +1787,23 @@ def main(argv: list[str] | None = None) -> int:
     res_p = sub.add_parser("resolve", help="Dismiss an open item without prompting.")
     res_p.add_argument("id", help="Item id.")
 
+    sub.add_parser("reconcile", help="Reconcile moved panes, dead paneSessions, and herdr badges.")
+
     args = parser.parse_args(argv)
 
+    if args.cmd == "reconcile":
+        stats = store.reconcile_herdr_state()
+        print(
+            f"Reconciled: pruned {stats['pruned_sessions']} stale pane session(s), "
+            f"migrated {stats['migrated_items']} item(s), "
+            f"synced {stats['synced_panes']} herdr badge(s)."
+        )
+        return 0
+
     if args.cmd == "list":
+        live_agents = store._herdr_live_agents()
+        store.reconcile_herdr_state(live_agents)
+        live_pane_ids = store.live_herdr_pane_ids(live_agents)
         pane_id, conv_id = store.current_herdr_pane()
         items = store.list_items(
             pane_id=pane_id,
@@ -1732,6 +1815,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         for item in items:
             pane_tag = f" ({item.pane_id})" if item.pane_id else ""
+            if live_pane_ids:
+                if item.pane_id is None:
+                    pane_tag += " [detached]"
+                elif item.pane_id not in live_pane_ids:
+                    pane_tag += " [closed pane]"
             created = store.created_line(item)
             md_tag = " (markdown)" if item.markdown else ""
             print(f"{created + ' ' if created else ''}[{item.id}] {item.title}{md_tag}{pane_tag}")

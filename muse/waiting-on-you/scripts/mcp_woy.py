@@ -20,11 +20,7 @@ import store
 
 
 def _pane_for_conversation(session_id: str) -> str | None:
-    with store._locked_state() as (_path, state):
-        for pane_id, entry in state.pane_sessions.items():
-            if entry.get("conversationId") == session_id:
-                return pane_id
-    return None
+    return store.resolve_pane_for_conversation(session_id)
 
 
 def apply_binding_env(environ: dict[str, str]) -> dict[str, str]:

@@ -78,3 +78,13 @@ class CodexWaitingOnYouTest(unittest.TestCase):
         self.assertIn("A label", context)
         self.assertIn("Optional action", context)
         self.assertEqual(codex_hook.handle_hook(prompt), {})
+
+    def test_moved_pane_resolves_live_pane_when_env_pane_is_dead(self) -> None:
+        live_agents = [{"pane_id": "w8:p4", "agent": "codex", "agent_session": {"value": "first"}}]
+        with (
+            patch.object(store, "_herdr_live_agents", return_value=live_agents),
+            patch.object(store, "live_pane_conversation", return_value="first"),
+        ):
+            self.call_tool("first", "add", title="After move")
+        (item,) = store.list_items(all_panes=True)
+        self.assertEqual(item.pane_id, "w8:p4")

@@ -84,7 +84,7 @@ The selected item opens with the local date and time it was added, to the minute
 - `d`: dismiss without answering, after a `y`/`n` confirmation; the agent learns of it from a system message on its next turn
 - `c`: copy detail to clipboard
 - Saved notes and attached images stay on the item when the popup closes; reopening shows them again (`n` adds another, `e` edits). They clear when the item is answered, dismissed, or resolved.
-- `a`: toggle focused pane vs all panes
+- `a`: cycle focused pane → all live panes → all panes including closed/detached sessions (toggles focused pane vs all panes when no closed/detached items exist)
 - `q` / `Esc`: close popup (also closes itself once no items remain in the current view). Only an Esc pressed on its own closes the popup or cancels the note being typed; an escape sequence such as `Option+Backspace` does neither.
 
 ## CLI fallback
@@ -93,6 +93,7 @@ The selected item opens with the local date and time it was added, to the minute
 python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py list --all
 python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py answer <id> [--choice "..."] [--note "..."] [--image /path/to/img.png]
 python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py resolve <id>
+python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py reconcile
 ```
 
 `resolve` removes the item without a confirmation and without telling the agent.

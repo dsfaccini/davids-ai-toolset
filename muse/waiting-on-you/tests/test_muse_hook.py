@@ -7,6 +7,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 os.environ["HERDR_PANE_ID"] = "w99:p1"
+os.environ["WAITING_ON_YOU_SKIP_HERDR"] = "1"
 _TMP = tempfile.TemporaryDirectory()
 os.environ["WAITING_ON_YOU_STATE_FILE"] = str(Path(_TMP.name) / "state.json")
 
@@ -86,6 +87,18 @@ class BindingTest(unittest.TestCase):
         mcp_woy.apply_binding_env(environ)
         self.assertEqual(environ["ANTIGRAVITY_CONVERSATION_ID"], "sess-1")
         self.assertEqual(environ["HERDR_PANE_ID"], "w99:p1")
+
+    def test_moved_pane_resolves_live_pane_when_env_pane_is_dead(self):
+        from unittest import mock
+
+        import mcp_woy
+
+        live_agents = [{"pane_id": "w5:p2", "agent": "muse", "agent_session": {"value": "sess-moved"}}]
+        with mock.patch.object(store, "_herdr_live_agents", return_value=live_agents):
+            self.assertEqual(muse_hook.pane_for_session("sess-moved"), "w5:p2")
+            environ = {"MUSE_SESSION_ID": "sess-moved"}
+            mcp_woy.apply_binding_env(environ)
+            self.assertEqual(environ["HERDR_PANE_ID"], "w5:p2")
 
 
 if __name__ == "__main__":
