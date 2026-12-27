@@ -70,7 +70,7 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
             conversation_id,
             env_pane=os.environ.get("HERDR_PANE_ID"),
         )
-        if pane_id is not None:
+        if pane_id is not None and not store.is_agy_subagent(conversation_id):
             store.record_pane_session(pane_id, conversation_id, cwd)
         if conversation_id is not None:
             tool, match_key = call_info
@@ -87,14 +87,15 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
         conversation_id,
         env_pane=os.environ.get("HERDR_PANE_ID"),
     )
+    subagent = store.is_agy_subagent(conversation_id)
 
     if event == "SessionStart":
-        if pane_id is not None:
+        if pane_id is not None and not subagent:
             store.record_pane_session(pane_id, conversation_id, cwd)
         return {}
 
     if event == "PreInvocation":
-        if pane_id is not None:
+        if pane_id is not None and not subagent:
             store.record_pane_session(pane_id, conversation_id, cwd)
         answers = store.drain_pending_answers(conversation_id=conversation_id, pane_id=pane_id)
         if conversation_id is not None:

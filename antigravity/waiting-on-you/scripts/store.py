@@ -11,6 +11,7 @@ import os
 import secrets
 import shutil
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -1002,9 +1003,103 @@ def _herdr_live_agents() -> list[dict[str, object]]:
     return [agent for agent in agents if isinstance(agent, dict)]
 
 
+def _agy_summaries_db_path() -> Path | None:
+    override = clean_text(os.environ.get("WAITING_ON_YOU_AGY_DB"))
+    if override is not None:
+        return Path(override).expanduser()
+    if os.environ.get("WAITING_ON_YOU_SKIP_HERDR") == "1":
+        return None
+    default = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    return default if default.is_file() else None
+
+
+def agy_root_conversation_id(conversation_id: str | None) -> str | None:
+    """Resolve an Antigravity subagent conversation ID to its top-level root conversation ID
+    via `~/.gemini/antigravity-cli/conversation_summaries.db` (read-only). Returns `conversation_id`
+    unchanged when it is already a root conversation or the DB is absent/unreadable."""
+    conv = clean_text(conversation_id)
+    if conv is None:
+        return None
+    db_path = _agy_summaries_db_path()
+    if db_path is None or not db_path.is_file():
+        return conv
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.2)
+    except sqlite3.Error:
+        return conv
+    try:
+        cur = conn.cursor()
+        seen: set[str] = {conv}
+        current = conv
+        for _ in range(10):
+            row = cur.execute(
+                "SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?",
+                (current,),
+            ).fetchone()
+            if not row:
+                break
+            parent = clean_text(row[0])
+            if parent is None or parent in seen:
+                break
+            seen.add(parent)
+            current = parent
+        return current
+    except sqlite3.Error:
+        return conv
+    finally:
+        conn.close()
+
+
+def is_agy_subagent(conversation_id: str | None) -> bool:
+    conv = clean_text(conversation_id)
+    if conv is None:
+        return False
+    root = agy_root_conversation_id(conv)
+    return root is not None and root != conv
+
+
+def canonical_herdr_pane(pane_id: str | None) -> str | None:
+    """Canonicalize a (possibly pre-move) herdr pane ID via `herdr pane get <pane_id>`.
+    On herdr 0.9.5+, a moved pane ID resolves deterministically to its current `pane_id`;
+    a destroyed pane returns `pane_not_found` (-> None). Returns `pane_id` unchanged when
+    herdr is disabled or unavailable."""
+    cleaned = clean_text(pane_id)
+    if cleaned is None:
+        return None
+    herdr = _herdr_bin()
+    if herdr is None:
+        return cleaned
+    try:
+        proc = subprocess.run(
+            [herdr, "pane", "get", cleaned],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return cleaned
+    if proc.returncode != 0:
+        return None
+    try:
+        parsed: object = json.loads(proc.stdout)
+    except ValueError:
+        return cleaned
+    if not isinstance(parsed, dict):
+        return cleaned
+    result = parsed.get("result")
+    if not isinstance(result, dict):
+        return None if "error" in parsed else cleaned
+    pane_obj = result.get("pane")
+    if not isinstance(pane_obj, dict):
+        return None
+    return clean_text(pane_obj.get("pane_id"))
+
+
 def _agent_session_value(agent: dict[str, object]) -> str | None:
     session = agent.get("agent_session")
-    return clean_text(session.get("value")) if isinstance(session, dict) else None
+    raw = clean_text(session.get("value")) if isinstance(session, dict) else None
+    return agy_root_conversation_id(raw) if raw is not None else None
 
 
 def _agent_woy_badge(agent: dict[str, object]) -> int:
@@ -1046,9 +1141,12 @@ def resolve_pane_for_conversation(
     agents = _herdr_live_agents() if live_agents is None else live_agents
     live_pane_ids = live_herdr_pane_ids(agents)
 
-    # A moved pane keeps its pre-move HERDR_PANE_ID in the shell env forever; discard it once dead.
+    # A moved pane keeps its pre-move HERDR_PANE_ID in the shell env forever. Canonicalize it via
+    # `herdr pane get` first (deterministic even while a subagent flips `agent_session`), and drop
+    # it if the pane is truly gone.
     if pane is not None and live_pane_ids and pane not in live_pane_ids:
-        pane = None
+        canonical = canonical_herdr_pane(pane)
+        pane = canonical if canonical is not None and canonical in live_pane_ids else None
 
     if conv is None:
         return pane
@@ -1130,6 +1228,9 @@ def resolve_client_pane(
     if pane is not None:
         if not live_pane_ids or pane in live_pane_ids:
             return pane
+        canonical = canonical_herdr_pane(pane)
+        if canonical is not None and canonical in live_pane_ids:
+            return canonical
     return resolve_pane_for_conversation(conv, env_pane=None, live_agents=live_agents)
 
 
@@ -1156,18 +1257,50 @@ def reconcile_herdr_state(
     with _locked_state() as (path, state):
         changed = False
         dead_convs: set[str] = set()
+        moved_pane_map: dict[str, str] = {}
         live_sessions: dict[str, dict[str, str]] = {}
         for pane_key, entry in state.pane_sessions.items():
             if pane_key in live_pane_ids:
-                live_sessions[pane_key] = entry
+                rec_conv = clean_text(entry.get("conversationId"))
+                root_conv = agy_root_conversation_id(rec_conv) if rec_conv is not None else None
+                if root_conv is not None and root_conv != rec_conv:
+                    fixed = dict(entry)
+                    fixed["conversationId"] = root_conv
+                    live_sessions[pane_key] = fixed
+                    changed = True
+                else:
+                    live_sessions[pane_key] = entry
             else:
                 pruned_sessions += 1
+                changed = True
                 dead_conv = clean_text(entry.get("conversationId"))
-                if dead_conv is not None:
-                    dead_convs.add(dead_conv)
-        if pruned_sessions > 0:
+                root_dead_conv = agy_root_conversation_id(dead_conv) if dead_conv is not None else None
+                if root_dead_conv is not None:
+                    dead_convs.add(root_dead_conv)
+                canonical = canonical_herdr_pane(pane_key)
+                if canonical is not None and canonical in live_pane_ids:
+                    moved_pane_map[pane_key] = canonical
+                    if root_dead_conv is not None:
+                        migrated_entry = dict(entry)
+                        migrated_entry["conversationId"] = root_dead_conv
+                        live_sessions.setdefault(canonical, migrated_entry)
+        if changed:
             state.pane_sessions = live_sessions
-            changed = True
+
+        # Canonicalize any dead item/answer/notice pane_id via `herdr pane get` too, even if its
+        # pre-move paneSessions entry was already pruned earlier.
+        for dead_pane in {
+            p
+            for p in (
+                *(item.pane_id for item in state.items),
+                *(ans.pane_id for ans in state.pending_answers),
+                *(notice.pane_id for notice in state.pending_notices),
+            )
+            if p is not None and p not in live_pane_ids and p not in moved_pane_map
+        }:
+            canonical = canonical_herdr_pane(dead_pane)
+            if canonical is not None and canonical in live_pane_ids:
+                moved_pane_map[dead_pane] = canonical
 
         dead_item_convs = {
             item.conversation_id
@@ -1206,7 +1339,11 @@ def reconcile_herdr_state(
 
         updated_items: list[WaitingItem] = []
         for item in state.items:
-            target_pane = conv_to_live_pane.get(item.conversation_id) if item.conversation_id else None
+            target_pane = (
+                moved_pane_map.get(item.pane_id)
+                if item.pane_id is not None and item.pane_id in moved_pane_map
+                else (conv_to_live_pane.get(item.conversation_id) if item.conversation_id else None)
+            )
             if target_pane is not None and item.pane_id != target_pane:
                 updated_items.append(replace(item, pane_id=target_pane))
                 migrated_items += 1
@@ -1217,7 +1354,11 @@ def reconcile_herdr_state(
 
         updated_answers: list[PendingAnswer] = []
         for ans in state.pending_answers:
-            target_pane = conv_to_live_pane.get(ans.conversation_id) if ans.conversation_id else None
+            target_pane = (
+                moved_pane_map.get(ans.pane_id)
+                if ans.pane_id is not None and ans.pane_id in moved_pane_map
+                else (conv_to_live_pane.get(ans.conversation_id) if ans.conversation_id else None)
+            )
             if target_pane is not None and ans.pane_id != target_pane:
                 updated_answers.append(replace(ans, pane_id=target_pane))
                 changed = True
@@ -1227,7 +1368,11 @@ def reconcile_herdr_state(
 
         updated_notices: list[PendingNotice] = []
         for notice in state.pending_notices:
-            target_pane = conv_to_live_pane.get(notice.conversation_id) if notice.conversation_id else None
+            target_pane = (
+                moved_pane_map.get(notice.pane_id)
+                if notice.pane_id is not None and notice.pane_id in moved_pane_map
+                else (conv_to_live_pane.get(notice.conversation_id) if notice.conversation_id else None)
+            )
             if target_pane is not None and notice.pane_id != target_pane:
                 updated_notices.append(replace(notice, pane_id=target_pane))
                 changed = True
@@ -1263,7 +1408,8 @@ def reconcile_herdr_state(
 def live_pane_conversation(pane_id: str) -> str | None:
     agent = _herdr_pane_agent(pane_id)
     session = agent.get("agent_session") if agent is not None else None
-    return clean_text(session.get("value")) if isinstance(session, dict) else None
+    raw = clean_text(session.get("value")) if isinstance(session, dict) else None
+    return agy_root_conversation_id(raw) if raw is not None else None
 
 
 def _herdr_pane_conversation_id(pane_id: str) -> str | None:

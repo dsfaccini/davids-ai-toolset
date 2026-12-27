@@ -2437,6 +2437,109 @@ class WaitingOnYouTest(unittest.TestCase):
         # Frame 3 (3rd 'a'): back to current pane.
         self.assertIn("Pane w1:p1", snapshots[3])
 
+    def test_canonical_herdr_pane_resolves_moved_pane_even_when_agent_session_flipped(self) -> None:
+        # Item still carries pre-move pane w3P:p11; paneSessions["w3P:p11"] was already pruned;
+        # live w5F:p4 currently has agent_session flipped to an unrelated subagent ID.
+        moved_item = store.add_item(
+            title="Moved pane item",
+            pane_id="w3P:p11",
+            conversation_id="conv-root",
+            use_environment=False,
+        )
+        live_agents = [
+            {
+                "pane_id": "w5F:p4",
+                "agent": "agy",
+                "agent_session": {"value": "conv-sub-other"},
+                "tokens": {"waiting_on_you": "1"},
+            },
+        ]
+
+        def fake_canonical(pane_id: str | None) -> str | None:
+            if pane_id == "w3P:p11":
+                return "w5F:p4"
+            if pane_id == "w99:p99":
+                return None
+            return pane_id
+
+        with (
+            mock.patch.object(store, "_herdr_live_agents", return_value=live_agents),
+            mock.patch.object(store, "canonical_herdr_pane", side_effect=fake_canonical),
+            mock.patch.object(store, "live_pane_conversation", return_value="conv-root"),
+        ):
+            self.assertEqual(store.resolve_client_pane("conv-root", env_pane="w3P:p11"), "w5F:p4")
+            self.assertEqual(
+                store.resolve_pane_for_conversation("conv-root", env_pane="w3P:p11"),
+                "w5F:p4",
+            )
+            stats = store.reconcile_herdr_state()
+        self.assertEqual(stats["migrated_items"], 1)
+        [reconciled] = store.list_items(all_panes=True)
+        self.assertEqual(reconciled.id, moved_item.id)
+        self.assertEqual(reconciled.pane_id, "w5F:p4")
+
+        # Also exercise canonical_herdr_pane's subprocess JSON parsing directly.
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[-1] == "w3P:p11":
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"result": {"pane": {"pane_id": "w5F:p4"}}}), stderr=""
+                )
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout=json.dumps({"error": {"code": "pane_not_found"}}), stderr=""
+            )
+
+        with (
+            mock.patch.object(store, "_herdr_bin", return_value="/usr/local/bin/herdr"),
+            mock.patch.object(subprocess, "run", side_effect=fake_run),
+        ):
+            self.assertEqual(store.canonical_herdr_pane("w3P:p11"), "w5F:p4")
+            self.assertIsNone(store.canonical_herdr_pane("w99:p99"))
+
+    def test_subagent_hooks_preserve_root_pane_session_and_normalize_live_conv(self) -> None:
+        import sqlite3
+
+        db_path = Path(self.tmpdir.name) / "conversation_summaries.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT)"
+        )
+        conn.execute("INSERT INTO conversation_summaries VALUES ('conv-root', '')")
+        conn.execute("INSERT INTO conversation_summaries VALUES ('conv-sub', 'conv-root')")
+        conn.execute("INSERT INTO conversation_summaries VALUES ('conv-grandchild', 'conv-sub')")
+        conn.commit()
+        conn.close()
+
+        with mock.patch.dict(os.environ, {"WAITING_ON_YOU_AGY_DB": str(db_path)}):
+            self.assertEqual(store.agy_root_conversation_id("conv-grandchild"), "conv-root")
+            self.assertTrue(store.is_agy_subagent("conv-sub"))
+            self.assertFalse(store.is_agy_subagent("conv-root"))
+
+            store.record_pane_session("w5F:p4", "conv-root", "/tmp/plaine")
+            os.environ["HERDR_PANE_ID"] = "w5F:p4"
+            hook.handle_hook({"hookEventName": "SessionStart", "conversationId": "conv-sub", "cwd": "/tmp/plaine"})
+            hook.handle_hook({"hookEventName": "PreInvocation", "conversationId": "conv-sub", "cwd": "/tmp/plaine"})
+
+            raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+            self.assertEqual(raw["paneSessions"]["w5F:p4"]["conversationId"], "conv-root")
+
+            # live_pane_conversation normalizes a subagent agent_session back to its root conversation.
+            with mock.patch.object(
+                store,
+                "_herdr_pane_agent",
+                return_value={"pane_id": "w5F:p4", "agent_session": {"value": "conv-sub"}},
+            ):
+                self.assertEqual(store.live_pane_conversation("w5F:p4"), "conv-root")
+
+            # reconcile_herdr_state heals a paneSessions entry that was previously overwritten by a subagent.
+            store.record_pane_session("w5F:p4", "conv-sub", "/tmp/plaine")
+            live_agents = [
+                {"pane_id": "w5F:p4", "agent": "agy", "agent_session": {"value": "conv-sub"}},
+            ]
+            with mock.patch.object(store, "_herdr_live_agents", return_value=live_agents):
+                store.reconcile_herdr_state()
+            healed = json.loads(self.state_file.read_text(encoding="utf-8"))
+            self.assertEqual(healed["paneSessions"]["w5F:p4"]["conversationId"], "conv-root")
+
 
 if __name__ == "__main__":
     unittest.main()
