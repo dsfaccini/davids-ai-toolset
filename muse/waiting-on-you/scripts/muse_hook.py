@@ -35,23 +35,29 @@ def pane_from_agent_list(agents: object, session_id: str) -> str | None:
     return None
 
 
-def pane_for_session(session_id: str | None) -> str | None:
+def pane_context_for_session(session_id: str | None) -> tuple[str | None, str | None]:
     env_pane = store.clean_text(os.environ.get("HERDR_PANE_ID"))
-    resolved = store.resolve_pane_for_conversation(session_id, env_pane=env_pane)
-    if resolved is not None:
-        return resolved
-    return None
+    return store.resolve_pane_context_for_conversation(
+        session_id,
+        env_pane=env_pane,
+        env_session=store.current_herdr_session(),
+    )
+
+
+def pane_for_session(session_id: str | None) -> str | None:
+    pane, _herdr_session = pane_context_for_session(session_id)
+    return pane
 
 
 def handle_hook(payload: dict[str, object]) -> dict[str, object]:
     event = payload.get("hook_event_name") or ""
     session_id = store.clean_text(payload.get("session_id"))
-    pane_id = pane_for_session(session_id)
+    pane_id, herdr_session = pane_context_for_session(session_id)
     cwd = store.clean_text(payload.get("cwd"))
 
     if event == "SessionStart":
         if pane_id is not None:
-            store.record_pane_session(pane_id, session_id, cwd)
+            store.record_pane_session(pane_id, session_id, cwd, herdr_session=herdr_session)
         return {
             "hookSpecificOutput": {
                 "hookEventName": event,
@@ -64,16 +70,28 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
 
     if event == "UserPromptSubmit":
         if pane_id is not None:
-            store.record_pane_session(pane_id, session_id, cwd)
-        answers = store.drain_pending_answers(conversation_id=session_id, pane_id=pane_id)
-        notices = store.drain_notices(conversation_id=session_id, pane_id=pane_id)
+            store.record_pane_session(pane_id, session_id, cwd, herdr_session=herdr_session)
+        answers = store.drain_pending_answers(
+            conversation_id=session_id,
+            pane_id=pane_id,
+            herdr_session=herdr_session,
+        )
+        notices = store.drain_notices(
+            conversation_id=session_id,
+            pane_id=pane_id,
+            herdr_session=herdr_session,
+        )
         context = "\n\n".join(message.text for message in [*answers, *notices])
         if context:
             return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
         return {}
 
     if event == "Stop" and payload.get("stop_hook_active") is not True:
-        answers = store.drain_pending_answers(conversation_id=session_id, pane_id=pane_id)
+        answers = store.drain_pending_answers(
+            conversation_id=session_id,
+            pane_id=pane_id,
+            herdr_session=herdr_session,
+        )
         if answers:
             return {"decision": "block", "reason": "\n\n".join(answer.text for answer in answers)}
 

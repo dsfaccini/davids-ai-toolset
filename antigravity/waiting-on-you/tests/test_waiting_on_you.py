@@ -111,7 +111,14 @@ class WaitingOnYouTest(unittest.TestCase):
         os.environ["WAITING_ON_YOU_STATE_FILE"] = str(self.state_file)
         os.environ["WAITING_ON_YOU_SKIP_HERDR"] = "1"
         os.environ["HERDR_PANE_ID"] = "w1:p1"
-        os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        for var in (
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "HERDR_SESSION",
+            "HERDR_SOCKET_PATH",
+            "HERDR_ACTIVE_PANE_ID",
+            "HERDR_MANAGER_SESSION",
+        ):
+            os.environ.pop(var, None)
         self.brain = self.tmp / "brain"
         os.environ["WAITING_ON_YOU_AGY_BRAIN_DIR"] = str(self.brain)
         self.pollers: list[store.WatchPoller] = []
@@ -2539,6 +2546,205 @@ class WaitingOnYouTest(unittest.TestCase):
                 store.reconcile_herdr_state()
             healed = json.loads(self.state_file.read_text(encoding="utf-8"))
             self.assertEqual(healed["paneSessions"]["w5F:p4"]["conversationId"], "conv-root")
+
+    def test_cross_session_pane_id_isolation_reconcile_shared_server_self_heal_and_wake(self) -> None:
+        # Both `default` and named session `ops` have a pane `wV:p1`.
+        default_sock = self.tmp / "herdr" / "herdr.sock"
+        ops_sock = self.tmp / "herdr" / "sessions" / "ops" / "herdr.sock"
+        default_sock.parent.mkdir(parents=True, exist_ok=True)
+        ops_sock.parent.mkdir(parents=True, exist_ok=True)
+        default_sock.write_text("", encoding="utf-8")
+        ops_sock.write_text("", encoding="utf-8")
+
+        self.assertEqual(store.current_herdr_session({"HERDR_SOCKET_PATH": str(default_sock)}), "default")
+        self.assertEqual(store.current_herdr_session({"HERDR_SOCKET_PATH": str(ops_sock)}), "ops")
+        self.assertEqual(
+            store.current_herdr_session({"HERDR_SESSION": "ops", "HERDR_SOCKET_PATH": str(default_sock)}),
+            "ops",
+        )
+
+        # Legacy unnamespaced item on `wV:p1` from `default` session (`conv-default`, closed in `default`).
+        legacy = store.add_item(
+            title="Legacy default item",
+            pane_id="wV:p1",
+            conversation_id="conv-default",
+            use_environment=False,
+        )
+        self.assertIsNone(legacy.herdr_session)
+
+        herdr_log = self.tmp / "herdr-multi.log"
+        send_log = self.tmp / "send-multi.log"
+        screen_file = self.tmp / "ops-screen.txt"
+        screen_file.write_text(self._AGY_EMPTY_SCREEN, encoding="utf-8")
+        fake_bin = self.tmp / "multi-bin"
+        fake_bin.mkdir(exist_ok=True)
+        fake_herdr = fake_bin / "herdr"
+        fake_herdr.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "%s\\n" "$*" >> "{herdr_log}"\n'
+            'sess="default"\n'
+            'if [[ "$1" == "--session" ]]; then sess="$2"; shift 2; fi\n'
+            'if [[ "$1 $2" == "session list" ]]; then\n'
+            '  echo \'{"sessions":[{"name":"default","running":true},{"name":"ops","running":true}]}\'\n'
+            "  exit 0\n"
+            "fi\n"
+            'if [[ "$1 $2" == "agent list" ]]; then\n'
+            '  if [[ "$sess" == "ops" ]]; then\n'
+            '    echo \'{"result":{"agents":[{"pane_id":"wV:p1","agent":"agy","agent_status":"idle","agent_session":{"value":"conv-ops"}}]}}\'\n'
+            "  else\n"
+            '    echo \'{"result":{"agents":[{"pane_id":"w12:p1F","agent":"agy","agent_status":"idle","agent_session":{"value":"conv-srv"}}]}}\'\n'
+            "  fi\n"
+            "  exit 0\n"
+            "fi\n"
+            'if [[ "$1 $2" == "pane get" ]]; then\n'
+            '  if [[ "$sess" == "ops" && "$3" == "wV:p1" ]]; then\n'
+            '    echo \'{"result":{"pane":{"pane_id":"wV:p1"}}}\'\n'
+            "    exit 0\n"
+            "  fi\n"
+            '  if [[ "$sess" == "default" && "$3" == "w12:p1F" ]]; then\n'
+            '    echo \'{"result":{"pane":{"pane_id":"w12:p1F"}}}\'\n'
+            "    exit 0\n"
+            "  fi\n"
+            '  echo \'{"error":{"code":"pane_not_found"}}\'\n'
+            "  exit 1\n"
+            "fi\n"
+            'if [[ "$1 $2" == "agent get" ]]; then\n'
+            '  if [[ "$sess" == "ops" && "$3" == "wV:p1" ]]; then\n'
+            '    echo \'{"result":{"agent":{"pane_id":"wV:p1","agent":"agy","agent_status":"idle","agent_session":{"value":"conv-ops"}}}}\'\n'
+            "    exit 0\n"
+            "  fi\n"
+            "  exit 1\n"
+            "fi\n"
+            'if [[ "$1 $2" == "agent read" && "$sess" == "ops" && "$3" == "wV:p1" ]]; then\n'
+            f'  cat "{screen_file}"\n'
+            "  exit 0\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_send = fake_bin / "herdr-send"
+        fake_send.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "%s\\n" "$*" >> "{send_log}"\n'
+            'if [[ "$1" != "--session" || "$2" != "ops" ]]; then\n'
+            '  echo \'{"error":{"code":"agent_not_found","message":"agent target wV:p1 not found"}}\' >&2\n'
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_herdr.chmod(0o755)
+        fake_send.chmod(0o755)
+        os.environ.pop("WAITING_ON_YOU_SKIP_HERDR", None)
+        os.environ["HERDR_BIN_PATH"] = str(fake_herdr)
+        os.environ["PATH"] = f"{fake_bin}:{os.environ.get('PATH', '')}"
+
+        # Client TUI in `ops` renders statusline on `wV:p1`: must NOT see `default`'s legacy `wV:p1` item,
+        # and must clear any stale token on `--session ops`.
+        os.environ["HERDR_PANE_ID"] = "wV:p1"
+        os.environ["HERDR_SOCKET_PATH"] = str(ops_sock)
+        os.environ["HERDR_MANAGER_SESSION"] = "default"
+        self.assertEqual(statusline.render_statusline({"conversation_id": "conv-ops", "cwd": "/tmp/ops"}), "")
+        self.assertIn(
+            "--session ops pane report-metadata wV:p1 --source waiting-on-you --clear-token waiting_on_you",
+            herdr_log.read_text(encoding="utf-8").splitlines(),
+        )
+
+        # Shared `agy server` inherited `default` socket & `w12:p1F`, while caller is `conv-ops` in `ops`.
+        os.environ["HERDR_PANE_ID"] = "w12:p1F"
+        os.environ["HERDR_SOCKET_PATH"] = str(default_sock)
+        store.record_pane_session("w12:p1F", "conv-srv", "/tmp/srv", herdr_session="default")
+        hook.handle_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-ops",
+                "cwd": "/tmp/ops",
+                "toolCall": {
+                    "id": "call_ops_add",
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "waiting-on-you_woy",
+                        "ToolName": "add",
+                        "Arguments": {"title": "Ops approval"},
+                    },
+                },
+            }
+        )
+        added = mcp_server.handle_tool_call("add", {"title": "Ops approval"})
+        self.assertNotIn("isError", added)
+
+        # Running reconcile from `default` must NOT prune `ops/wV:p1` or migrate `Legacy default item` onto `ops`.
+        store.reconcile_herdr_state()
+        raw_after_reconcile = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertIn("ops/wV:p1", raw_after_reconcile["paneSessions"])
+        self.assertIn("w12:p1F", raw_after_reconcile["paneSessions"])
+
+        ops_items = store.list_items(pane_id="wV:p1", conversation_id="conv-ops", herdr_session="ops")
+        self.assertEqual([i.title for i in ops_items], ["Ops approval"])
+        self.assertEqual(ops_items[0].herdr_session, "ops")
+        self.assertIn(
+            "--session ops pane report-metadata wV:p1 --source waiting-on-you --token waiting_on_you=1",
+            herdr_log.read_text(encoding="utf-8").splitlines(),
+        )
+
+        # Popup opened via prefix+y in `ops` sees `Ops approval` in pane view, `Ops approval (ops:wV:p1)` in live
+        # view (hiding closed `default:wV:p1`), and marks `Legacy default item (wV:p1) [closed pane]` in all view.
+        os.environ["HERDR_ACTIVE_PANE_ID"] = "wV:p1"
+        os.environ["HERDR_SOCKET_PATH"] = str(ops_sock)
+        win_pane = self._run_fake_tui([ord("a"), ord("a"), ord("q")])
+        joined_all = "\n".join(win_pane.texts)
+        self.assertIn("(ops:wV:p1)", joined_all)
+        self.assertIn("Legacy default item (wV:p1) [closed pane]", joined_all)
+
+        # Answering `Ops approval` while `HERDR_MANAGER_SESSION=default` passes `--session ops` to herdr-send.
+        _target, _msg, mode = store.answer_item(ops_items[0].id)
+        self.assertEqual(mode, "sent")
+        self.assertTrue(send_log.read_text(encoding="utf-8").startswith("--session ops wV:p1 "))
+
+        # Self-healing: simulate an older in-memory MCP process writing an item for `conv-ops` without herdrSession.
+        raw = json.loads(self.state_file.read_text(encoding="utf-8"))
+        raw["items"].append(
+            {
+                "id": "oldmcp",
+                "title": "Unstamped ops item",
+                "createdAt": time.time(),
+                "paneId": "wV:p1",
+                "conversationId": "conv-ops",
+                "cwd": "/tmp/ops",
+            }
+        )
+        self.state_file.write_text(json.dumps(raw), encoding="utf-8")
+        herdr_log.write_text("", encoding="utf-8")
+        os.environ["HERDR_PANE_ID"] = "wV:p1"
+        os.environ["HERDR_SOCKET_PATH"] = str(ops_sock)
+        rendered = statusline.render_statusline({"conversation_id": "conv-ops", "cwd": "/tmp/ops"})
+        self.assertIn("1 waiting on you", rendered)
+        self.assertIn("Unstamped ops item", rendered)
+        healed = next(i for i in store.list_items(all_panes=True) if i.id == "oldmcp")
+        self.assertEqual(healed.herdr_session, "ops")
+        self.assertIn(
+            "--session ops pane report-metadata wV:p1 --source waiting-on-you --token waiting_on_you=1",
+            herdr_log.read_text(encoding="utf-8").splitlines(),
+        )
+
+    def test_subagent_transcript_fallback_resolves_root_without_sqlite_db(self) -> None:
+        sub_id = "sub-conv-transcript-only"
+        sub_logs = self.brain / sub_id / ".system_generated" / "logs"
+        sub_logs.mkdir(parents=True, exist_ok=True)
+        (sub_logs / "transcript.jsonl").write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "content": "[Message] timestamp=2026-12-28T00:00:00Z sender=conv-parent priority=MESSAGE_PRIORITY_HIGH content=run",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(store.agy_root_conversation_id(sub_id), "conv-parent")
+        self.assertTrue(store.is_agy_subagent(sub_id))
 
 
 if __name__ == "__main__":

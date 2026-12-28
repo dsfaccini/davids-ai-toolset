@@ -8,6 +8,8 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 os.environ["HERDR_PANE_ID"] = "w99:p1"
 os.environ["WAITING_ON_YOU_SKIP_HERDR"] = "1"
+for _var in ("HERDR_SESSION", "HERDR_SOCKET_PATH", "HERDR_ACTIVE_PANE_ID", "HERDR_MANAGER_SESSION"):
+    os.environ.pop(_var, None)
 _TMP = tempfile.TemporaryDirectory()
 os.environ["WAITING_ON_YOU_STATE_FILE"] = str(Path(_TMP.name) / "state.json")
 
@@ -99,6 +101,16 @@ class BindingTest(unittest.TestCase):
             environ = {"MUSE_SESSION_ID": "sess-moved"}
             mcp_woy.apply_binding_env(environ)
             self.assertEqual(environ["HERDR_PANE_ID"], "w5:p2")
+
+    def test_mcp_wrapper_binds_session_env_across_named_herdr_session(self):
+        import mcp_woy
+
+        store.record_pane_session("w99:p2", "sess-named", "/tmp", herdr_session="ops")
+        environ = {"MUSE_SESSION_ID": "sess-named"}
+        mcp_woy.apply_binding_env(environ)
+        self.assertEqual(environ["ANTIGRAVITY_CONVERSATION_ID"], "sess-named")
+        self.assertEqual(environ["HERDR_PANE_ID"], "w99:p2")
+        self.assertEqual(environ["HERDR_SESSION"], "ops")
 
 
 if __name__ == "__main__":

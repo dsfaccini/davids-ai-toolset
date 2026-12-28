@@ -201,16 +201,19 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
         if codex:
             conv_arg = thread
             pane_arg = store.clean_text(arguments.get("_woy_pane"))
+            sess_arg = store.clean_text(arguments.get("_woy_herdr_session"))
             cwd_arg = store.clean_text(arguments.get("_woy_cwd"))
             use_env = False
         elif bound is not None:
             conv_arg = bound.conversation_id
             pane_arg = bound.pane_id
+            sess_arg = bound.herdr_session
             cwd_arg = bound.cwd
             use_env = False
         else:
             conv_arg = None
             pane_arg = None
+            sess_arg = None
             cwd_arg = None
             use_env = True
         item = store.add_item(
@@ -222,6 +225,7 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
             markdown=arguments.get("markdown") is True,
             conversation_id=conv_arg,
             pane_id=pane_arg,
+            herdr_session=sess_arg,
             cwd=cwd_arg,
             use_environment=use_env,
             watch=watch,
@@ -250,16 +254,20 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
     if name == "list":
         if codex:
             pane_id = None
+            sess_id = None
             conv_id = thread
         elif bound is not None:
             pane_id = bound.pane_id
+            sess_id = bound.herdr_session
             conv_id = bound.conversation_id
         else:
             pane_id = store.clean_text(os.environ.get("HERDR_PANE_ID"))
+            sess_id = store.current_herdr_session()
             conv_id = store.clean_text(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
         items = store.list_items(
             pane_id=pane_id,
             conversation_id=conv_id,
+            herdr_session=sess_id,
             all_panes=(pane_id is None and conv_id is None),
         )
         if not items:

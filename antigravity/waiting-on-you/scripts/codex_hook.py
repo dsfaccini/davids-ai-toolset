@@ -32,10 +32,20 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
         if not isinstance(arguments, dict):
             return {}
         env_pane = store.clean_text(os.environ.get("HERDR_PANE_ID"))
-        pane = store.resolve_pane_for_conversation(thread, env_pane=env_pane)
-        if pane is not None and store.live_pane_conversation(pane) != thread:
+        pane, herdr_session = store.resolve_pane_context_for_conversation(
+            thread,
+            env_pane=env_pane,
+            env_session=store.current_herdr_session(),
+        )
+        live_conv = (
+            store.live_pane_conversation(pane)
+            if pane is not None and herdr_session is None
+            else (store.live_pane_conversation(pane, herdr_session=herdr_session) if pane is not None else None)
+        )
+        if pane is not None and live_conv != thread:
             # A shared app server can inherit another terminal's environment.
             pane = None
+            herdr_session = None
         return {
             "hookSpecificOutput": {
                 "hookEventName": event,
@@ -44,6 +54,7 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
                     **arguments,
                     "_woy_thread": thread,
                     "_woy_pane": pane,
+                    "_woy_herdr_session": herdr_session if pane is not None else None,
                     "_woy_cwd": store.clean_text(payload.get("cwd")),
                 },
             }

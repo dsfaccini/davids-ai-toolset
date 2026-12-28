@@ -24,6 +24,8 @@ class CodexWaitingOnYouTest(unittest.TestCase):
             "HERDR_PANE_ID": "other-pane",
         })
         environment.start()
+        for var in ("HERDR_SESSION", "HERDR_SOCKET_PATH", "HERDR_ACTIVE_PANE_ID", "HERDR_MANAGER_SESSION"):
+            os.environ.pop(var, None)
         self.addCleanup(environment.stop)
 
     def call_tool(self, thread: str, name: str, **arguments: object) -> dict[str, object]:

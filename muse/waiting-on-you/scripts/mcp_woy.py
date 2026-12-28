@@ -19,8 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import store
 
 
-def _pane_for_conversation(session_id: str) -> str | None:
-    return store.resolve_pane_for_conversation(session_id)
+def _pane_context_for_conversation(session_id: str) -> tuple[str | None, str | None]:
+    return store.resolve_pane_context_for_conversation(session_id)
 
 
 def apply_binding_env(environ: dict[str, str]) -> dict[str, str]:
@@ -28,9 +28,11 @@ def apply_binding_env(environ: dict[str, str]) -> dict[str, str]:
     if session_id is not None:
         environ["ANTIGRAVITY_CONVERSATION_ID"] = session_id
         if store.clean_text(environ.get("HERDR_PANE_ID")) is None:
-            pane_id = _pane_for_conversation(session_id)
+            pane_id, herdr_session = _pane_context_for_conversation(session_id)
             if pane_id is not None:
                 environ["HERDR_PANE_ID"] = pane_id
+            if herdr_session is not None and store.clean_text(environ.get("HERDR_SESSION")) is None:
+                environ["HERDR_SESSION"] = herdr_session
     return environ
 
 

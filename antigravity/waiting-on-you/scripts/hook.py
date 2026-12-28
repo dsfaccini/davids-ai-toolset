@@ -66,12 +66,13 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
         call_info = _tool_call_name_and_key(payload)
         if call_info is None:
             return {"decision": "allow"}
-        pane_id = store.resolve_pane_for_conversation(
+        pane_id, herdr_session = store.resolve_pane_context_for_conversation(
             conversation_id,
             env_pane=os.environ.get("HERDR_PANE_ID"),
+            env_session=store.current_herdr_session(),
         )
         if pane_id is not None and not store.is_agy_subagent(conversation_id):
-            store.record_pane_session(pane_id, conversation_id, cwd)
+            store.record_pane_session(pane_id, conversation_id, cwd, herdr_session=herdr_session)
         if conversation_id is not None:
             tool, match_key = call_info
             store.record_pending_tool_call(
@@ -79,25 +80,31 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
                 match_key,
                 conversation_id=conversation_id,
                 pane_id=pane_id,
+                herdr_session=herdr_session,
                 cwd=cwd,
             )
         return {"decision": "allow"}
 
-    pane_id = store.resolve_pane_for_conversation(
+    pane_id, herdr_session = store.resolve_pane_context_for_conversation(
         conversation_id,
         env_pane=os.environ.get("HERDR_PANE_ID"),
+        env_session=store.current_herdr_session(),
     )
     subagent = store.is_agy_subagent(conversation_id)
 
     if event == "SessionStart":
         if pane_id is not None and not subagent:
-            store.record_pane_session(pane_id, conversation_id, cwd)
+            store.record_pane_session(pane_id, conversation_id, cwd, herdr_session=herdr_session)
         return {}
 
     if event == "PreInvocation":
         if pane_id is not None and not subagent:
-            store.record_pane_session(pane_id, conversation_id, cwd)
-        answers = store.drain_pending_answers(conversation_id=conversation_id, pane_id=pane_id)
+            store.record_pane_session(pane_id, conversation_id, cwd, herdr_session=herdr_session)
+        answers = store.drain_pending_answers(
+            conversation_id=conversation_id,
+            pane_id=pane_id,
+            herdr_session=herdr_session,
+        )
         if conversation_id is not None:
             # Antigravity wakes the agent as soon as a task ends, before the MCP server's next poll;
             # checking here puts the watch's notice in the same model call as the task's own message.
@@ -106,7 +113,11 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
                 since = min(item.created_at for item in watched) - _TASK_END_LOOKBACK_SECONDS
                 store.apply_watch_ends(watched, agy_tasks.TaskEnds(since=since))
         # Notices (how a watch ended, a dismissal) ride along here only: Stop would start a turn for them.
-        notices = store.drain_notices(conversation_id=conversation_id, pane_id=pane_id)
+        notices = store.drain_notices(
+            conversation_id=conversation_id,
+            pane_id=pane_id,
+            herdr_session=herdr_session,
+        )
         steps: list[dict[str, object]] = [{"userMessage": ans.text} for ans in answers]
         steps.extend({"systemMessage": {"systemMessage": notice.text}} for notice in notices)
         if not steps:
@@ -117,7 +128,11 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
         reason_code = store.clean_text(payload.get("terminationReason")) or ""
         if reason_code in ("USER_CANCELED", "ERROR"):
             return {}
-        answers = store.drain_pending_answers(conversation_id=conversation_id, pane_id=pane_id)
+        answers = store.drain_pending_answers(
+            conversation_id=conversation_id,
+            pane_id=pane_id,
+            herdr_session=herdr_session,
+        )
         if not answers:
             return {}
         combined = "\n\n".join(ans.text for ans in answers)

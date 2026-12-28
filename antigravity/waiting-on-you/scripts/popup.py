@@ -942,12 +942,21 @@ def _draw_tui(
     for idx in range(scroll_start, min(len(items), scroll_start + list_rows)):
         item = items[idx]
         marker = "▸ " if idx == selected else "  "
-        pane_tag = f" ({item.pane_id})" if show_all and item.pane_id else ""
+        if show_all and item.pane_id:
+            tag = (
+                f"{item.herdr_session}:{item.pane_id}"
+                if item.herdr_session and item.herdr_session != "default"
+                else item.pane_id
+            )
+            pane_tag = f" ({tag})"
+        else:
+            pane_tag = ""
         badges: list[str] = []
         if show_all and live_pane_ids:
-            if item.pane_id is None:
+            item_key = store.item_pane_key(item.pane_id, item.herdr_session)
+            if item_key is None:
                 badges.append("detached")
-            elif item.pane_id not in live_pane_ids:
+            elif item_key not in live_pane_ids:
                 badges.append("closed pane")
         if item.markdown or (item.detail is not None and _md_looks_like(item.detail)):
             badges.append("md")
@@ -1244,7 +1253,7 @@ def _answer(
     item is selected next."""
     has_notes = note is not None or bool(notes)
     sending_to = item.route.agent if item.route is not None and choice is not None and not has_notes and not images else None
-    if sending_to is None and item.route is None and store.idle_wake_kind(item.pane_id) is not None:
+    if sending_to is None and item.route is None and store.idle_wake_kind(item.pane_id, herdr_session=item.herdr_session) is not None:
         sending_to = "your agent"
     if sending_to is not None:
         height, width = stdscr.getmaxyx()
@@ -1276,15 +1285,19 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         curses.init_pair(2, curses.COLOR_CYAN, -1)
     stdscr.timeout(500)
 
-    live_agents = store._herdr_live_agents()
-    store.reconcile_herdr_state(live_agents)
-    live_pane_ids = store.live_herdr_pane_ids(live_agents)
+    agents_by_session = store._herdr_all_live_agents()
+    store.reconcile_herdr_state(agents_by_session=agents_by_session)
+    live_pane_ids = store.all_live_herdr_pane_keys(agents_by_session)
 
     pane_id, conv_id = store.current_herdr_pane()
+    herdr_session = store.current_herdr_session()
     if initial_all or (pane_id is None and conv_id is None):
         if live_pane_ids:
             all_initial = store.list_items(all_panes=True)
-            has_live_initial = any(it.pane_id is not None and it.pane_id in live_pane_ids for it in all_initial)
+            has_live_initial = any(
+                (k := store.item_pane_key(it.pane_id, it.herdr_session)) is not None and k in live_pane_ids
+                for it in all_initial
+            )
             scope_mode = "live" if has_live_initial or not all_initial else "all"
         else:
             scope_mode = "all"
@@ -1317,18 +1330,25 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             items = store.list_items(
                 pane_id=pane_id,
                 conversation_id=conv_id,
+                herdr_session=herdr_session,
                 all_panes=False,
             )
         else:
             all_items = store.list_items(all_panes=True)
             if scope_mode == "live" and live_pane_ids:
-                items = [it for it in all_items if it.pane_id is not None and it.pane_id in live_pane_ids]
+                items = [
+                    it
+                    for it in all_items
+                    if (k := store.item_pane_key(it.pane_id, it.herdr_session)) is not None and k in live_pane_ids
+                ]
                 orphaned_count = len(all_items) - len(items)
             else:
                 items = all_items
                 if live_pane_ids:
                     orphaned_count = sum(
-                        1 for it in all_items if it.pane_id is None or it.pane_id not in live_pane_ids
+                        1
+                        for it in all_items
+                        if (k := store.item_pane_key(it.pane_id, it.herdr_session)) is None or k not in live_pane_ids
                     )
         if items:
             had_items = True
@@ -1339,7 +1359,11 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             all_items = store.list_items(all_panes=True)
             if all_items and not flash:
                 if live_pane_ids:
-                    live_other = [it for it in all_items if it.pane_id is not None and it.pane_id in live_pane_ids]
+                    live_other = [
+                        it
+                        for it in all_items
+                        if (k := store.item_pane_key(it.pane_id, it.herdr_session)) is not None and k in live_pane_ids
+                    ]
                     orphaned_other = len(all_items) - len(live_other)
                     if live_other and orphaned_other:
                         flash = f"{len(live_other)} open in live panes (+{orphaned_other} closed/detached) — press [a]."
@@ -1462,8 +1486,14 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                 scope_mode = "all" if scope_mode == "pane" else "pane"
             else:
                 all_now = store.list_items(all_panes=True)
-                has_live = any(it.pane_id is not None and it.pane_id in live_pane_ids for it in all_now)
-                has_orphaned = any(it.pane_id is None or it.pane_id not in live_pane_ids for it in all_now)
+                has_live = any(
+                    (k := store.item_pane_key(it.pane_id, it.herdr_session)) is not None and k in live_pane_ids
+                    for it in all_now
+                )
+                has_orphaned = any(
+                    (k := store.item_pane_key(it.pane_id, it.herdr_session)) is None or k not in live_pane_ids
+                    for it in all_now
+                )
                 if scope_mode == "pane":
                     scope_mode = "live" if has_live or not has_orphaned else "all"
                 elif scope_mode == "live":
@@ -1801,24 +1831,35 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "list":
-        live_agents = store._herdr_live_agents()
-        store.reconcile_herdr_state(live_agents)
-        live_pane_ids = store.live_herdr_pane_ids(live_agents)
+        agents_by_session = store._herdr_all_live_agents()
+        store.reconcile_herdr_state(agents_by_session=agents_by_session)
+        live_pane_ids = store.all_live_herdr_pane_keys(agents_by_session)
         pane_id, conv_id = store.current_herdr_pane()
+        herdr_session = store.current_herdr_session()
         items = store.list_items(
             pane_id=pane_id,
             conversation_id=conv_id,
+            herdr_session=herdr_session,
             all_panes=bool(args.all) or (pane_id is None and conv_id is None),
         )
         if not items:
             print("Nothing waiting on you.")
             return 0
         for item in items:
-            pane_tag = f" ({item.pane_id})" if item.pane_id else ""
+            if item.pane_id:
+                tag = (
+                    f"{item.herdr_session}:{item.pane_id}"
+                    if item.herdr_session and item.herdr_session != "default"
+                    else item.pane_id
+                )
+                pane_tag = f" ({tag})"
+            else:
+                pane_tag = ""
             if live_pane_ids:
-                if item.pane_id is None:
+                item_key = store.item_pane_key(item.pane_id, item.herdr_session)
+                if item_key is None:
                     pane_tag += " [detached]"
-                elif item.pane_id not in live_pane_ids:
+                elif item_key not in live_pane_ids:
                     pane_tag += " [closed pane]"
             created = store.created_line(item)
             md_tag = " (markdown)" if item.markdown else ""
