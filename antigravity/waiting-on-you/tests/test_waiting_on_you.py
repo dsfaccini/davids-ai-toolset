@@ -2069,6 +2069,86 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertIn("[1] Approve B3", scroll_text)
         self.assertIn("\x1b[?1007l", exit_text)
 
+    def test_tui_idle_poll_skips_redundant_redraws_until_state_or_size_changes(self) -> None:
+        store.add_item(
+            title="Idle redraw check",
+            detail="See https://example.com/pr/42 for details.",
+            conversation_id="conv-idle-redraw",
+        )
+        draw_calls = 0
+        real_draw = popup._draw_tui
+
+        def counting_draw(*args: object, **kwargs: object) -> int:
+            nonlocal draw_calls
+            draw_calls += 1
+            return real_draw(*args, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch.object(popup, "_draw_tui", side_effect=counting_draw):
+            self._run_fake_tui([-1, -1, -1, curses.KEY_RESIZE, -1, ord("q")])
+
+        # Initial draw + one redraw after KEY_RESIZE; idle -1 polls must not redraw.
+        self.assertEqual(draw_calls, 2)
+
+    def test_pty_idle_popup_with_links_emits_zero_bytes_between_polls(self) -> None:
+        store.add_item(
+            title="Link item idle quiet check",
+            detail="Open https://example.com/builds/123 or [docs](https://example.com/docs).",
+            markdown=True,
+            conversation_id="conv-pty-idle-quiet",
+        )
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPTS_DIR / "popup.py")],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        initial = bytearray()
+        during_idle = bytearray()
+
+        def drain(buf: bytearray, wait_s: float) -> None:
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master_fd], [], [], 0.05)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master_fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+
+        try:
+            drain(initial, 0.5)
+            # Wait across >2 timeout(500) ticks with no input or store mutations.
+            drain(during_idle, 1.3)
+            os.write(master_fd, b"q")
+            after_exit = bytearray()
+            drain(after_exit, 0.4)
+            rc = proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master_fd)
+
+        self.assertEqual(rc, 0)
+
+        self.assertIn("https://example.com/builds/123", initial.decode("utf-8", errors="replace"))
+        self.assertEqual(
+            during_idle,
+            bytearray(),
+            "idle waiting-on-you popup must not emit PTY redraw bytes every 500ms",
+        )
+
     def test_tui_key_mouse_drains_sgr_tail_in_list_confirm_and_prompt(self) -> None:
         # On Linux ncurses 6.4+ (kmous=\E[<), keypad mode returns KEY_MOUSE and leaves
         # "65;15;12M" in the buffer. It must scroll in list view and drain cleanly in

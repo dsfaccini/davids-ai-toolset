@@ -1313,6 +1313,9 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
     had_items = False
     scroll = 0
     scroll_id: str | None = None
+    layout: dict[str, int] = {}
+    last_render_key: object | None = None
+    live_pane_ids_key = frozenset(live_pane_ids)
 
     def draft_snapshot() -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
         # Unsent notes/images by item id: what closing the popup must not lose.
@@ -1386,7 +1389,6 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         if items and items[selected].id != scroll_id:
             scroll = 0
             scroll_id = items[selected].id
-        layout: dict[str, int] = {}
         show_all = scope_mode != "pane"
         scope_label: str | None = None
         if scope_mode == "live":
@@ -1397,23 +1399,52 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             )
         elif scope_mode == "all" and live_pane_ids:
             scope_label = "All panes incl. closed/detached"
-        scroll = _draw_tui(
-            stdscr,
-            items,
+        render_key = (
+            stdscr.getmaxyx(),
+            tuple(items),
             selected,
-            notes,
-            images,
-            show_all=show_all,
-            pane_id=pane_id,
-            flash=flash,
-            scroll=scroll,
-            layout_out=layout,
-            scope_label=scope_label,
-            live_pane_ids=live_pane_ids,
+            current_drafts,
+            show_all,
+            pane_id,
+            flash,
+            scroll,
+            scope_label,
+            live_pane_ids_key,
         )
+        if render_key != last_render_key:
+            layout = {}
+            scroll = _draw_tui(
+                stdscr,
+                items,
+                selected,
+                notes,
+                images,
+                show_all=show_all,
+                pane_id=pane_id,
+                flash=flash,
+                scroll=scroll,
+                layout_out=layout,
+                scope_label=scope_label,
+                live_pane_ids=live_pane_ids,
+            )
+            last_render_key = (
+                stdscr.getmaxyx(),
+                tuple(items),
+                selected,
+                current_drafts,
+                show_all,
+                pane_id,
+                flash,
+                scroll,
+                scope_label,
+                live_pane_ids_key,
+            )
 
         key = stdscr.getch()
-        if key in (-1, curses.KEY_RESIZE):
+        if key == -1:
+            continue
+        last_render_key = None
+        if key == curses.KEY_RESIZE:
             continue
         _key_log(f"getch={key!r}")
         flash = ""
@@ -1589,22 +1620,41 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             pick_idx = 0
             if len(item_notes) > 1:
                 picker_flash = ""
+                last_picker_key: object | None = None
                 while item_notes:
                     pick_idx = max(0, min(pick_idx, len(item_notes) - 1))
-                    scroll = _draw_tui(
-                        stdscr,
-                        items,
-                        selected,
-                        notes,
-                        images,
-                        show_all=show_all,
-                        pane_id=pane_id,
-                        flash=picker_flash,
-                        scroll=scroll,
-                        note_pick_idx=pick_idx,
+                    picker_key = (
+                        stdscr.getmaxyx(),
+                        tuple(item_notes),
+                        pick_idx,
+                        picker_flash,
+                        scroll,
                     )
+                    if picker_key != last_picker_key:
+                        scroll = _draw_tui(
+                            stdscr,
+                            items,
+                            selected,
+                            notes,
+                            images,
+                            show_all=show_all,
+                            pane_id=pane_id,
+                            flash=picker_flash,
+                            scroll=scroll,
+                            note_pick_idx=pick_idx,
+                        )
+                        last_picker_key = (
+                            stdscr.getmaxyx(),
+                            tuple(item_notes),
+                            pick_idx,
+                            picker_flash,
+                            scroll,
+                        )
                     pkey = stdscr.getch()
-                    if pkey in (-1, curses.KEY_RESIZE):
+                    if pkey == -1:
+                        continue
+                    last_picker_key = None
+                    if pkey == curses.KEY_RESIZE:
                         continue
                     picker_flash = ""
                     if pkey == curses.KEY_MOUSE:
