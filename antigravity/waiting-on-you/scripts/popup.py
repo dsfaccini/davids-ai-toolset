@@ -615,6 +615,24 @@ def _emit_link_spans(spans: list[tuple[int, int, str, str, int]], width: int) ->
     sys.stdout.flush()
 
 
+_CLOSE_LABEL = "✕ close (ctrl+click)"
+
+
+def _emit_links_after_refresh(stdscr: curses.window, spans: list[tuple[int, int, str, str, int]], width: int) -> None:
+    if not spans or not isinstance(stdscr, curses.window):
+        return
+    # Link spans are a cosmetic redraw after the refresh; a failure there must never take the TUI down.
+    with contextlib.suppress(curses.error, OverflowError, OSError, ValueError):
+        _emit_link_spans(spans, width)
+    # The raw emission moved the real cursor, but curses still believes it is where refresh left it.
+    # Put the real cursor back there, or the next refresh (the note prompt on the bottom line) writes
+    # at the wrong row and the screen stays desynced until a resize forces a repaint.
+    with contextlib.suppress(curses.error, OSError):
+        cursor_y, cursor_x = stdscr.getyx()
+        sys.stdout.write(f"\x1b[{cursor_y + 1};{cursor_x + 1}H")
+        sys.stdout.flush()
+
+
 def _md_looks_like(text: str) -> bool:
     # Plain details stay verbatim. A heading, fence, table delimiter, Markdown
     # link, or a **bold** pair means the author wrote Markdown, flag or no flag:
@@ -917,6 +935,12 @@ def _draw_tui(
         else ("All panes" if show_all else (f"Pane {pane_id}" if pane_id else "Current session"))
     )
     header = f" {store.TITLE} · {scope} ({len(items)} open) "
+    # The close link leaves mouse reporting off: herdr routes the Ctrl+click on it to herdr-plugin/.
+    close_spans: list[tuple[int, int, str, str, int]] = []
+    close_col = width - 1 - len(_CLOSE_LABEL)
+    if _str_width(header) <= close_col:
+        header = header + " " * (close_col - _str_width(header)) + _CLOSE_LABEL
+        close_spans.append((close_col, width - 1, "woy:close", _CLOSE_LABEL, curses.color_pair(1) | curses.A_BOLD))
     try:
         stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
         stdscr.addnstr(0, 0, header.ljust(width - 1), width - 1)
@@ -932,6 +956,9 @@ def _draw_tui(
         if flash:
             stdscr.addnstr(height - 1, 1, flash, width - 2, curses.A_DIM)
         stdscr.refresh()
+        if link_spans_out is not None:
+            link_spans_out.extend(close_spans)
+        _emit_links_after_refresh(stdscr, close_spans, width)
         return scroll
 
     selected = max(0, min(selected, len(items) - 1))
@@ -1095,7 +1122,7 @@ def _draw_tui(
     # as one logical line. The next logical line starts below wherever the
     # wrap actually ended. Link spans are recorded by cell index for the
     # OSC 8 pass after the refresh below.
-    link_spans: list[tuple[int, int, str, str, int]] = []
+    link_spans: list[tuple[int, int, str, str, int]] = list(close_spans)
     row = body_start
     visible_end = shown_scroll
     for idx in range(shown_scroll, len(body)):
@@ -1224,17 +1251,7 @@ def _draw_tui(
     stdscr.refresh()
     if link_spans_out is not None:
         link_spans_out.extend(link_spans)
-    if link_spans and isinstance(stdscr, curses.window):
-        # Link spans are a cosmetic redraw after the refresh; a failure there must never take the TUI down.
-        with contextlib.suppress(curses.error, OverflowError, OSError, ValueError):
-            _emit_link_spans(link_spans, width)
-        # The raw emission moved the real cursor, but curses still believes it is where refresh left it.
-        # Put the real cursor back there, or the next refresh (the note prompt on the bottom line) writes
-        # at the wrong row and the screen stays desynced until a resize forces a repaint.
-        with contextlib.suppress(curses.error, OSError):
-            cursor_y, cursor_x = stdscr.getyx()
-            sys.stdout.write(f"\x1b[{cursor_y + 1};{cursor_x + 1}H")
-            sys.stdout.flush()
+    _emit_links_after_refresh(stdscr, link_spans, width)
     return shown_scroll
 
 

@@ -34,6 +34,9 @@ import hook  # noqa: E402
 import mcp_server  # noqa: E402
 import popup  # noqa: E402
 import statusline  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "herdr-plugin"))
+import click  # noqa: E402
 import store  # noqa: E402
 
 
@@ -743,6 +746,33 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertIn("1 waiting on you", rendered)
         self.assertIn("Approve deploy", rendered)
         self.assertIn("prefix+y", rendered)
+
+    def test_statusline_row_is_an_open_link_only_in_a_herdr_pane(self) -> None:
+        store.add_item(title="Approve deploy", pane_id="w1:p1", conversation_id="conv-link")
+        with mock.patch.object(store, "resolve_client_pane", return_value="w1:p1"):
+            linked = statusline.render_statusline({"conversation_id": "conv-link"})
+        self.assertTrue(linked.startswith("\x1b]8;;woy:open\x1b\\"))
+        self.assertTrue(linked.endswith("\x1b]8;;\x1b\\"))
+        with mock.patch.object(store, "resolve_client_pane", return_value=None):
+            self.assertNotIn("\x1b]8;", statusline.render_statusline({"conversation_id": "conv-link"}))
+
+    def test_tui_header_has_a_close_link_with_and_without_items(self) -> None:
+        item = store.add_item(title="Close me", conversation_id="conv-close")
+        for items in ([item], []):
+            spans: list[tuple[int, int, str, str, int]] = []
+            with mock.patch.object(curses, "color_pair", return_value=0):
+                popup._draw_tui(_FakeWindow([]), items, 0, {}, {}, show_all=False, pane_id="w1:p1", flash="", link_spans_out=spans)  # type: ignore[arg-type]
+            self.assertEqual([(url, text) for _s, _e, url, text, _a in spans], [("woy:close", "✕ close (ctrl+click)")])
+
+    def test_close_click_signals_only_the_popup(self) -> None:
+        def reply(*argvs: list[str]) -> dict[str, object]:
+            processes = [{"argv": argv, "pid": 100 + n} for n, argv in enumerate(argvs)]
+            return {"result": {"process_info": {"foreground_processes": processes}}}
+
+        self.assertEqual(click.popup_pids(reply(["python3", "../scripts/popup.py"])), [100])
+        self.assertEqual(click.popup_pids(reply(["caffeinate"], ["python3", "/x/scripts/popup.py"])), [101])
+        self.assertEqual(click.popup_pids(reply(["agy"], ["python3", "server.py"], ["vim", "popup.py"])), [])
+        self.assertEqual(click.popup_pids({"error": {"code": "pane_not_found"}}), [])
 
     def test_mcp_stdio_ndjson_and_content_length(self) -> None:
         env = dict(os.environ)

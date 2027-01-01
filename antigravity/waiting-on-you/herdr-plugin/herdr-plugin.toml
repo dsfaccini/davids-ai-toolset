@@ -1,0 +1,34 @@
+id = "davids-ai-toolset.waiting-on-you"
+name = "waiting-on-you"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Open and close the waiting-on-you pane with Ctrl+click"
+platforms = ["macos", "linux"]
+
+[[panes]]
+id = "popup"
+title = "Waiting on you"
+placement = "overlay"
+command = ["python3", "../scripts/popup.py"]
+
+[[actions]]
+id = "open"
+title = "Open waiting-on-you"
+command = ["python3", "click.py", "open"]
+
+[[actions]]
+id = "close"
+title = "Close waiting-on-you"
+command = ["python3", "click.py", "close"]
+
+[[link_handlers]]
+id = "open"
+title = "Open waiting-on-you"
+pattern = "^woy:open$"
+action = "open"
+
+[[link_handlers]]
+id = "close"
+title = "Close waiting-on-you"
+pattern = "^woy:close$"
+action = "close"

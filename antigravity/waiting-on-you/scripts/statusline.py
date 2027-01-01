@@ -14,6 +14,9 @@ import store  # noqa: E402
 PEACH_BOLD = "\x1b[1;38;5;215m"
 DIM = "\x1b[2m"
 RESET = "\x1b[0m"
+# herdr-plugin/ handles a Ctrl+click on this link.
+LINK_OPEN = "\x1b]8;;woy:open\x1b\\"
+LINK_END = "\x1b]8;;\x1b\\"
 
 
 def render_statusline(payload: dict[str, object], *, shortcut: str = "prefix+y") -> str:
@@ -41,7 +44,12 @@ def render_statusline(payload: dict[str, object], *, shortcut: str = "prefix+y")
     title = first.title
     if len(title) > 60:
         title = title[:57] + "..."
-    return f"{PEACH_BOLD}{len(items)} waiting on you{RESET} {DIM}· {title} · {shortcut}{RESET}"
+    if pane_id is None:
+        return f"{PEACH_BOLD}{len(items)} waiting on you{RESET} {DIM}· {title} · {shortcut}{RESET}"
+    return (
+        f"{LINK_OPEN}{PEACH_BOLD}{len(items)} waiting on you{RESET} "
+        f"{DIM}· {title} · ctrl+click or {shortcut}{RESET}{LINK_END}"
+    )
 
 
 def main() -> int:

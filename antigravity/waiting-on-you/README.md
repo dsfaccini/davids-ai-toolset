@@ -10,7 +10,7 @@ Because `agy` CLI has no native TUI side-pane mod API, this plugin combines:
 - **Watched tasks**: `add` takes the id of a background `run_command` task as `watch`, and the item clears itself when that task ends (see [Watches](#watches)).
 - **Routed items**: `add` takes `route`, and a pressed option with no note goes to another agent through `woy-relay` (see [Routes](#routes)).
 - **Markdown items**: `add` takes `markdown: true` to render `detail` as Markdown in the pane (headings, lists, code, tables, links); without it, detail shows exactly as written. Set it only when the detail carries that formatting. A detail that already reads as Markdown (a heading, **bold**, a table, a link) renders either way, so a session started before the flag existed still shows its Markdown properly. Links carry OSC 8 markers, so Cmd-click opens them and double-click selects the whole URL even when it wraps.
-- **`/statusline` script** (`scripts/statusline.py`) showing `<N> waiting on you · <title> · prefix+y` beneath the built-in status bar.
+- **`/statusline` script** (`scripts/statusline.py`) showing `<N> waiting on you · <title> · ctrl+click or prefix+y` beneath the built-in status bar.
 - **Herdr pane TUI & CLI** (`scripts/popup.py`) to inspect and answer open items across the originating pane or all panes, syncing the `waiting_on_you` pane token to herdr so panes/tabs/workspaces show the peach indicator dot.
 
 An answer to a busy agent arrives at its next `PreInvocation` or `Stop` hook. A settled agent (`idle` or `done` in herdr, or an Antigravity pane reporting `working` only because background subagents are running while the main composer is idle and empty) is handed the answer straight away through `herdr-send` — typed, after its dialog/focus/empty-box checks, since Antigravity has no receiver — so it starts a turn with your answer instead of sleeping until your next prompt. A send that refuses or cannot be confirmed queues the answer as before, with the reason attached.
@@ -45,6 +45,14 @@ key = "prefix+y"
 type = "pane"
 command = "python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py"
 ```
+
+4. Link the herdr plugin, so Ctrl+click opens and closes the TUI:
+
+```sh
+herdr plugin link /path/to/davids-ai-toolset/antigravity/waiting-on-you/herdr-plugin
+```
+
+Ctrl+click the statusline row to open the TUI, and `✕ close (ctrl+click)` in its header to close it. herdr routes only Ctrl+click to plugins, on macOS too, and only while its `mouse_capture` is on (the default). Closing this way drops a note you are still typing; saved notes stay.
 
 ## Watches
 
@@ -85,6 +93,7 @@ The selected item opens with the local date and time it was added, to the minute
 - `c`: copy detail to clipboard
 - Saved notes and attached images stay on the item when the popup closes; reopening shows them again (`n` adds another, `e` edits). They clear when the item is answered, dismissed, or resolved.
 - `a`: cycle focused pane → all live panes → all panes including closed/detached sessions (toggles focused pane vs all panes when no closed/detached items exist)
+- Ctrl+click on `✕ close` in the header: close popup (needs the herdr plugin, install step 4; a pane too narrow for the label omits it)
 - `q` / `Esc`: close popup (also closes itself once no items remain in the current view). Only an Esc pressed on its own closes the popup or cancels the note being typed; an escape sequence such as `Option+Backspace` does neither.
 
 ## CLI fallback
