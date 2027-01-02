@@ -40,6 +40,7 @@ _KILLED_EXIT_CODES = frozenset(128 + sig for sig in (signal.SIGHUP, signal.SIGIN
 
 
 ROUTE_ERROR = "route needs options, and an agent and a ref that are not empty"
+ROUTE_MULTI_SELECT_ERROR = "route does not support multiSelect"
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,7 @@ class WaitingItem:
     detail: str | None = None
     unblocks: str | None = None
     options: tuple[str, ...] | None = None
+    multi_select: bool = False
     text_answer: bool = False
     markdown: bool = False
     created_at: float = 0.0
@@ -91,6 +93,8 @@ class WaitingItem:
             data["unblocks"] = self.unblocks
         if self.options is not None:
             data["options"] = list(self.options)
+        if self.multi_select:
+            data["multiSelect"] = True
         if self.text_answer:
             data["textAnswer"] = True
         if self.markdown:
@@ -126,6 +130,7 @@ class WaitingItem:
         if item_id is None or title is None:
             return None
         options = clean_texts(raw.get("options"))
+        multi_select = options is not None and raw.get("multiSelect") is True
         created_raw = raw.get("createdAt")
         created_at = float(created_raw) if isinstance(created_raw, (int, float)) else 0.0
         watch = clean_text(raw.get("watch"))
@@ -135,6 +140,7 @@ class WaitingItem:
             detail=clean_text(raw.get("detail")),
             unblocks=clean_text(raw.get("unblocks")),
             options=options,
+            multi_select=multi_select,
             text_answer=(options is None and raw.get("textAnswer") is True),
             markdown=(raw.get("markdown") is True),
             created_at=created_at,
@@ -147,7 +153,7 @@ class WaitingItem:
             watch_state=clean_text(raw.get("watchState")) if watch is not None else None,
             watch_exit_code=clean_exit_code(raw.get("watchExitCode")),
             watch_owner=clean_text(raw.get("watchOwner")),
-            route=clean_route(raw.get("route"), options),
+            route=clean_route(raw.get("route"), options, multi_select=multi_select),
         )
 
 
@@ -312,6 +318,7 @@ class StoreState:
     pending_notices: list[PendingNotice]
     drafts: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]
     pending_tool_calls: list[PendingToolCall]
+    draft_choices: dict[str, tuple[int, ...]]
 
 
 def clean_text(value: object) -> str | None:
@@ -354,9 +361,14 @@ def _format_bullet_notes(notes: tuple[str, ...]) -> str:
     return "\n".join("- " + entry.replace("\n", "\n  ") for entry in notes)
 
 
-def clean_route(value: object, options: tuple[str, ...] | None) -> Route | None:
-    """A route with an agent and a ref, on an item with options, keeping the followups of those options only."""
-    if not isinstance(value, dict) or options is None:
+def clean_route(
+    value: object,
+    options: tuple[str, ...] | None,
+    *,
+    multi_select: bool = False,
+) -> Route | None:
+    """A route with an agent and a ref, on a single-select item with options, keeping the followups of those options only."""
+    if not isinstance(value, dict) or options is None or multi_select:
         return None
     agent = clean_text(value.get("agent"))
     ref = clean_text(value.get("ref"))
@@ -408,6 +420,19 @@ def replies_dir() -> Path:
     return state_file_path().parent / "replies"
 
 
+def _clean_choice_indices(value: object, max_options: int | None = None) -> tuple[int, ...]:
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        return ()
+    seen: set[int] = set()
+    for entry in value:
+        if isinstance(entry, bool) or not isinstance(entry, int) or entry < 0:
+            continue
+        if max_options is not None and entry >= max_options:
+            continue
+        seen.add(entry)
+    return tuple(sorted(seen))
+
+
 def _empty_state() -> StoreState:
     return StoreState(
         items=[],
@@ -416,6 +441,7 @@ def _empty_state() -> StoreState:
         pending_notices=[],
         drafts={},
         pending_tool_calls=[],
+        draft_choices={},
     )
 
 
@@ -468,14 +494,15 @@ def _load_unlocked(path: Path, now: float) -> StoreState:
             if entry_map:
                 pane_sessions[pane_key] = entry_map
 
-    # Drafts (typed-but-unsent notes and images) belong to open items only;
+    # Drafts (typed-but-unsent notes, images, and toggled multi-select choices) belong to open items only;
     # one whose item has left, or expired with it, drops here.
     drafts: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+    draft_choices: dict[str, tuple[int, ...]] = {}
     raw_drafts = raw.get("drafts")
     if isinstance(raw_drafts, dict):
-        item_ids = {item.id for item in items}
+        items_by_id = {item.id: item for item in items}
         for draft_id, draft_value in raw_drafts.items():
-            if not isinstance(draft_id, str) or draft_id not in item_ids or not isinstance(draft_value, dict):
+            if not isinstance(draft_id, str) or draft_id not in items_by_id or not isinstance(draft_value, dict):
                 continue
             raw_notes = draft_value.get("notes")
             if isinstance(raw_notes, list):
@@ -486,6 +513,11 @@ def _load_unlocked(path: Path, now: float) -> StoreState:
             draft_images = clean_texts(draft_value.get("images")) or ()
             if draft_notes or draft_images:
                 drafts[draft_id] = (draft_notes, draft_images)
+            owner_item = items_by_id[draft_id]
+            if owner_item.multi_select and owner_item.options is not None:
+                parsed_choices = _clean_choice_indices(draft_value.get("choices"), len(owner_item.options))
+                if parsed_choices:
+                    draft_choices[draft_id] = parsed_choices
 
     pending_tool_calls: list[PendingToolCall] = []
     call_cutoff = now - PENDING_TOOL_CALL_TTL_SECONDS
@@ -503,29 +535,34 @@ def _load_unlocked(path: Path, now: float) -> StoreState:
         pending_notices=notices,
         drafts=drafts,
         pending_tool_calls=pending_tool_calls,
+        draft_choices=draft_choices,
     )
 
 
 def _save_unlocked(path: Path, state: StoreState) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    draft_ids = state.drafts.keys() | state.draft_choices.keys()
+    drafts_payload: dict[str, dict[str, object]] = {}
+    for draft_id in draft_ids:
+        draft_notes, draft_images = state.drafts.get(draft_id, ((), ()))
+        chosen = state.draft_choices.get(draft_id, ())
+        entry_payload: dict[str, object] = {}
+        if draft_notes:
+            entry_payload["notes"] = list(draft_notes)
+            entry_payload["note"] = draft_notes[0] if len(draft_notes) == 1 else _format_bullet_notes(draft_notes)
+        if draft_images:
+            entry_payload["images"] = list(draft_images)
+        if chosen:
+            entry_payload["choices"] = list(chosen)
+        if entry_payload:
+            drafts_payload[draft_id] = entry_payload
     payload: dict[str, object] = {
         "version": 1,
         "items": [item.to_dict() for item in state.items],
         "pendingAnswers": [ans.to_dict() for ans in state.pending_answers],
         "pendingNotices": [notice.to_dict() for notice in state.pending_notices],
         "paneSessions": state.pane_sessions,
-        "drafts": {
-            draft_id: {
-                **({"notes": list(draft_notes)} if draft_notes else {}),
-                **(
-                    {"note": draft_notes[0] if len(draft_notes) == 1 else _format_bullet_notes(draft_notes)}
-                    if draft_notes
-                    else {}
-                ),
-                **({"images": list(draft_images)} if draft_images else {}),
-            }
-            for draft_id, (draft_notes, draft_images) in state.drafts.items()
-        },
+        "drafts": drafts_payload,
     }
     if state.pending_tool_calls:
         payload["pendingToolCalls"] = [call.to_dict() for call in state.pending_tool_calls]
@@ -1010,6 +1047,7 @@ def add_item(
     detail: str | None = None,
     unblocks: str | None = None,
     options: tuple[str, ...] | None = None,
+    multi_select: bool = False,
     text_answer: bool = False,
     markdown: bool = False,
     pane_id: str | None = None,
@@ -1060,12 +1098,14 @@ def add_item(
         item_id = secrets.token_hex(3)
         while item_id in existing_ids:
             item_id = secrets.token_hex(3)
+        resolved_multi_select = options is not None and multi_select
         item = WaitingItem(
             id=item_id,
             title=cleaned_title,
             detail=clean_text(detail),
             unblocks=clean_text(unblocks),
             options=options,
+            multi_select=resolved_multi_select,
             text_answer=(options is None and text_answer),
             markdown=markdown,
             created_at=now,
@@ -1077,7 +1117,7 @@ def add_item(
             dismiss_on=dismiss_on if cleaned_watch is not None else None,
             watch_state=WATCH_RUNNING if cleaned_watch is not None else None,
             watch_owner=clean_text(watch_owner) if cleaned_watch is not None else None,
-            route=route if options is not None else None,
+            route=route if (options is not None and not resolved_multi_select) else None,
         )
         state.items.append(item)
         open_count = (
@@ -1111,6 +1151,7 @@ def resolve_item(item_id: str, *, conversation_id: str | None = None) -> Waiting
         if removed is not None:
             state.items = remaining
             state.drafts.pop(removed.id, None)
+            state.draft_choices.pop(removed.id, None)
             if removed.pane_id is not None:
                 open_count = count_for_pane(
                     state.items,
@@ -1158,6 +1199,7 @@ def resolve_conversation_items(conversation_id: str) -> int:
             state.items = kept_items
             for draft_id in removed_ids:
                 state.drafts.pop(draft_id, None)
+                state.draft_choices.pop(draft_id, None)
             state.pending_answers = kept_answers
             state.pending_notices = kept_notices
             for pane, sess in removed_panes:
@@ -1277,16 +1319,51 @@ def _save_long_note(note: str) -> str | None:
     return str(path)
 
 
+def load_draft_choices() -> dict[str, tuple[int, ...]]:
+    """Unsent toggled option indices by item id for multi-select items."""
+    with _locked_state() as (_path, state):
+        return dict(state.draft_choices)
+
+
+def save_draft_choices(item_id: str, choices: Sequence[int] = ()) -> None:
+    """Replace an item's unsent multi-select choice indices; an empty sequence clears them."""
+    cleaned_id = clean_text(item_id)
+    if cleaned_id is None:
+        return
+    with _locked_state() as (path, state):
+        owner = next((item for item in state.items if item.id == cleaned_id), None)
+        max_options = len(owner.options) if owner is not None and owner.multi_select and owner.options is not None else 0
+        cleaned = _clean_choice_indices(list(choices), max_options) if max_options > 0 else ()
+        if not cleaned:
+            state.draft_choices.pop(cleaned_id, None)
+        else:
+            state.draft_choices[cleaned_id] = cleaned
+        _save_unlocked(path, state)
+
+
+def _clean_choices(choice: str | None = None, choices: Sequence[str] = ()) -> tuple[str, ...]:
+    out: list[str] = []
+    cleaned_single = clean_text(choice)
+    if cleaned_single is not None:
+        out.append(cleaned_single)
+    for entry in choices:
+        cleaned = clean_text(entry)
+        if cleaned is not None and cleaned not in out:
+            out.append(cleaned)
+    return tuple(out)
+
+
 def format_answer_message(
     item: WaitingItem,
     *,
     choice: str | None = None,
+    choices: Sequence[str] = (),
     note: str | None = None,
     notes: Sequence[str] = (),
     note_alone: bool = False,
     images: tuple[str, ...] = (),
 ) -> str:
-    cleaned_choice = clean_text(choice)
+    cleaned_choices = _clean_choices(choice, choices)
     cleaned_notes = _clean_notes(notes)
     cleaned_single = clean_text(note)
     if cleaned_single is not None:
@@ -1312,8 +1389,9 @@ def format_answer_message(
             )
     head = f'on the "{TITLE}" pane: {item.title} [{item.id}]'
     lines: list[str] = []
-    if cleaned_choice is not None:
-        lines.append(f'The user picked "{cleaned_choice}" {head}')
+    if cleaned_choices:
+        picked = ", ".join(f'"{entry}"' for entry in cleaned_choices)
+        lines.append(f"The user picked {picked} {head}")
         if note_body is not None:
             if saved_note is not None:
                 lines.append(f"{'Notes' if is_multi else 'Note'}: {saved_note}.")
@@ -1327,6 +1405,8 @@ def format_answer_message(
         lines.append(f"The user replied {head}")
         if note_body is not None:
             lines.append(f"Reply {saved_note}." if saved_note is not None else note_body)
+    elif item.multi_select:
+        raise ValueError("at least one choice is required")
     else:
         lines.append(f"The user marked done {head}")
         if note_body is not None:
@@ -2296,6 +2376,7 @@ def answer_item(
     item_id: str,
     *,
     choice: str | None = None,
+    choices: Sequence[str] = (),
     note: str | None = None,
     notes: Sequence[str] = (),
     note_alone: bool = False,
@@ -2317,7 +2398,8 @@ def answer_item(
     if cleaned_id is None:
         raise ValueError("item id is required")
     cleaned_images = tuple(p for p in (clean_text(i) for i in images) if p is not None)
-    cleaned_choice = clean_text(choice)
+    cleaned_choices = _clean_choices(choice, choices)
+    single_choice = cleaned_choices[0] if len(cleaned_choices) == 1 else None
 
     now = time.time()
     target: WaitingItem | None = None
@@ -2336,6 +2418,7 @@ def answer_item(
         message = format_answer_message(
             target,
             choice=choice,
+            choices=choices,
             note=note,
             notes=notes,
             note_alone=note_alone,
@@ -2343,10 +2426,13 @@ def answer_item(
         )
         state.items = remaining
         state.drafts.pop(target.id, None)
+        state.draft_choices.pop(target.id, None)
         has_notes = clean_text(note) is not None or bool(_clean_notes(notes))
         if target.route is not None:
-            if cleaned_choice is None:
+            if not cleaned_choices:
                 why = "the user answered without picking an option"
+            elif len(cleaned_choices) > 1:
+                why = "the user picked multiple options"
             elif has_notes or cleaned_images:
                 why = "the user added a note or an image"
         if target.route is not None and why is not None:
@@ -2369,12 +2455,12 @@ def answer_item(
         _save_unlocked(path, state)
 
     wake_kind = idle_wake_kind(target.pane_id, herdr_session=target.herdr_session) if target.route is None else None
-    if target.route is not None and cleaned_choice is not None and why is None:
+    if target.route is not None and single_choice is not None and why is None:
         # The item is already off the list: whatever stops the relay, the answer goes to the item's agent.
         interrupted: BaseException | None = None
         try:
             _sync_herdr_pane_compat(target.pane_id, open_count, target.herdr_session)
-            why = _relay(target, target.route, cleaned_choice)
+            why = _relay(target, target.route, single_choice)
         except Exception as exc:
             why = f"the relay failed ({type(exc).__name__}), delivery unconfirmed"
         except BaseException as exc:
@@ -2385,7 +2471,7 @@ def answer_item(
                 _queue_notice(
                     state,
                     target,
-                    f'The user picked "{cleaned_choice}" on the {_item_head(target)}; '
+                    f'The user picked "{single_choice}" on the {_item_head(target)}; '
                     f"woy-relay delivered it to {target.route.agent}",
                     time.time(),
                 )
@@ -2488,6 +2574,7 @@ def dismiss_item(item_id: str) -> WaitingItem | None:
             return None
         state.items = [item for item in state.items if item is not removed]
         state.drafts.pop(removed.id, None)
+        state.draft_choices.pop(removed.id, None)
         _queue_notice(state, removed, f"The user dismissed without answering on the {_item_head(removed)}", now)
         if removed.pane_id is not None:
             open_count = count_for_pane(
@@ -2544,6 +2631,7 @@ def finish_watch(item_id: str, owner_id: str, exit_code: int | None) -> WaitingI
             ended = replace(item, watch_state=WATCH_EXITED, watch_exit_code=exit_code)
             del state.items[index]
             state.drafts.pop(item.id, None)
+            state.draft_choices.pop(item.id, None)
             removed = True
             text = f"Watch exited with code {exit_code}; the item left the {_item_head(item)}"
         else:

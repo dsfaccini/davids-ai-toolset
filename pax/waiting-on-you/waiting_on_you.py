@@ -77,6 +77,8 @@ class _WaitingItem(Protocol):
     @property
     def options(self) -> tuple[str, ...] | None: ...
     @property
+    def multi_select(self) -> bool: ...
+    @property
     def text_answer(self) -> bool: ...
     @property
     def markdown(self) -> bool: ...
@@ -121,13 +123,20 @@ class _WatchPoller(Protocol):
 class _StoreModule(Protocol):
     TITLE: str
     ROUTE_ERROR: str
+    ROUTE_MULTI_SELECT_ERROR: str
     WatchEnd: Callable[..., _WatchEnd]
     WatchPoller: Callable[[Callable[[_WaitingItem], _WatchEnd | None]], _WatchPoller]
 
     def clean_text(self, value: object) -> str | None: ...
     def clean_texts(self, value: object) -> tuple[str, ...] | None: ...
     def clean_exit_codes(self, value: object) -> tuple[int, ...] | None: ...
-    def clean_route(self, value: object, options: tuple[str, ...] | None) -> _Route | None: ...
+    def clean_route(
+        self,
+        value: object,
+        options: tuple[str, ...] | None,
+        *,
+        multi_select: bool = False,
+    ) -> _Route | None: ...
     def watch_status_line(self, item: _WaitingItem) -> str | None: ...
     def created_line(self, item: _WaitingItem) -> str | None: ...
     def state_file_path(self) -> Path: ...
@@ -143,6 +152,7 @@ class _StoreModule(Protocol):
         detail: str | None = None,
         unblocks: str | None = None,
         options: tuple[str, ...] | None = None,
+        multi_select: bool = False,
         text_answer: bool = False,
         markdown: bool = False,
         pane_id: str | None = None,
@@ -167,6 +177,7 @@ class _StoreModule(Protocol):
         item_id: str,
         *,
         choice: str | None = None,
+        choices: Sequence[str] = (),
         note: str | None = None,
         note_alone: bool = False,
         images: tuple[str, ...] = (),
@@ -363,6 +374,7 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
             detail: str | None = None,
             unblocks: str | None = None,
             options: list[str] | None = None,
+            multi_select: bool = False,
             text_answer: bool = False,
             markdown: bool = False,
             watch: str | None = None,
@@ -383,7 +395,8 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 title: The action or question, one line. Example: "Plug in the SD card".
                 detail: What the user needs to do it: exact command, link, or path.
                 unblocks: What you will do once it is answered.
-                options: Choices the user picks one of.
+                options: Choices the user picks one of (or multiple when multi_select is True).
+                multi_select: Allow the user to pick multiple options before submitting. Ignored without options.
                 text_answer: The answer is a typed value (no done button). Ignored when options are given.
                 markdown: Detail is Markdown to render in the pane (headings, lists, code, tables, links).
                     Omit, and detail shows exactly as written.
@@ -397,6 +410,7 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                     (`followups`). Needs options. Leave it out when the answer needs your judgment.
             """
             cleaned_options = _STORE.clean_texts(options) if options is not None else None
+            resolved_multi_select = cleaned_options is not None and multi_select
             status_path: Path | None = None
             if (cleaned_watch := _STORE.clean_text(watch)) is not None:
                 status_path = Path(cleaned_watch).expanduser()
@@ -412,7 +426,9 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 return "Not added: dismiss_on must be a non-empty list of exit codes 0-255."
             if codes is not None and status_path is None:
                 return "Not added: dismiss_on needs watch."
-            cleaned_route = _STORE.clean_route(route, cleaned_options)
+            if route is not None and resolved_multi_select:
+                return f"Not added: {_STORE.ROUTE_MULTI_SELECT_ERROR}."
+            cleaned_route = _STORE.clean_route(route, cleaned_options, multi_select=resolved_multi_select)
             if route is not None and cleaned_route is None:
                 return f"Not added: {_STORE.ROUTE_ERROR}."
             poller = self._ensure_watch_poller() if status_path is not None else None
@@ -421,6 +437,7 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 detail=detail,
                 unblocks=unblocks,
                 options=cleaned_options,
+                multi_select=resolved_multi_select,
                 text_answer=(cleaned_options is None and text_answer),
                 markdown=markdown,
                 pane_id=self._pane_id(),
@@ -567,7 +584,8 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 if item.detail:
                     lines.append(f"    {item.detail}")
                 if item.options:
-                    lines.append(f"    options: {', '.join(item.options)}")
+                    opt_label = "options (multi)" if item.multi_select else "options"
+                    lines.append(f"    {opt_label}: {', '.join(item.options)}")
                 watch_line = _STORE.watch_status_line(item)
                 if watch_line is not None:
                     lines.append(f"    {watch_line}")
@@ -583,7 +601,7 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
 
         if sub == "answer" and len(args) >= 2:
             item_id = args[1]
-            choice: str | None = None
+            choices: list[str] = []
             note_parts: list[str] = []
             image_paths: list[str] = []
             note_alone = False
@@ -591,7 +609,7 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
             while i < len(args):
                 tok = args[i]
                 if tok == "--choice" and i + 1 < len(args):
-                    choice = args[i + 1]
+                    choices.append(args[i + 1])
                     i += 2
                 elif tok == "--note" and i + 1 < len(args):
                     note_parts.append(args[i + 1])
@@ -606,7 +624,13 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                     note_parts.append(tok)
                     i += 1
             note = " ".join(note_parts).strip() or None
-            return self._answer(item_id, choice=choice, note=note, note_alone=note_alone, images=tuple(image_paths))
+            return self._answer(
+                item_id,
+                choices=tuple(choices),
+                note=note,
+                note_alone=note_alone,
+                images=tuple(image_paths),
+            )
 
         raise ValueError("Usage: /woy [list | answer <id> [--choice C] [--note N] [--image PATH] [--reply] | resolve <id>]")
 
@@ -614,7 +638,7 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
         self,
         item_id: str,
         *,
-        choice: str | None,
+        choices: tuple[str, ...],
         note: str | None,
         note_alone: bool,
         images: tuple[str, ...],
@@ -622,7 +646,7 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
         """Answer off the event loop: a routed answer waits on woy-relay for up to a minute."""
         try:
             answered, _, _ = await asyncio.to_thread(
-                _STORE.answer_item, item_id, choice=choice, note=note, note_alone=note_alone, images=images
+                _STORE.answer_item, item_id, choices=choices, note=note, note_alone=note_alone, images=images
             )
         except (KeyError, ValueError) as exc:
             raise ValueError(str(exc)) from exc

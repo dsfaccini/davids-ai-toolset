@@ -921,6 +921,7 @@ def _draw_tui(
     layout_out: dict[str, int] | None = None,
     scope_label: str | None = None,
     live_pane_ids: set[str] | None = None,
+    selected_choices: dict[str, set[int]] | None = None,
 ) -> int:
     stdscr.erase()
     height, width = stdscr.getmaxyx()
@@ -987,6 +988,10 @@ def _draw_tui(
                 badges.append("closed pane")
         if item.markdown or (item.detail is not None and _md_looks_like(item.detail)):
             badges.append("md")
+        if item.multi_select:
+            picked_for_item = selected_choices.get(item.id) if selected_choices is not None else None
+            if picked_for_item:
+                badges.append(f"{len(picked_for_item)} picked")
         item_notes = notes.get(item.id)
         if item_notes:
             badges.append("note" if len(item_notes) == 1 else f"{len(item_notes)} notes")
@@ -1016,12 +1021,26 @@ def _draw_tui(
     # wrap as before; a markdown item's detail comes from _md_lines.
     body: list[tuple[int, list[tuple[str, int]]]] = []
 
-    def put_wrapped(text: str, attr: int = curses.A_NORMAL, indent: int = 2) -> None:
+    def put_wrapped(
+        text: str,
+        attr: int = curses.A_NORMAL,
+        indent: int = 2,
+        subsequent_indent: str = "",
+    ) -> None:
         wrap_width = max(10, width - indent - 2)
         for raw_line in text.splitlines() or [""]:
             # Long tokens stay whole (see _md_wrap): addstr wraps them at the
             # edge, keeping a URL one logical line in the terminal.
-            chunks = textwrap.wrap(raw_line, width=wrap_width, break_long_words=False, break_on_hyphens=False) or [""]
+            chunks = (
+                textwrap.wrap(
+                    raw_line,
+                    width=wrap_width,
+                    subsequent_indent=subsequent_indent,
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+                or [""]
+            )
             for chunk in chunks:
                 body.append((indent, [(chunk, attr)]))
 
@@ -1056,9 +1075,31 @@ def _draw_tui(
     saved_images = images.get(current.id, [])
 
     body.append((2, []))
-    if current.options is not None:
-        btn_line = "  ".join(f"[{i + 1}] {opt}" for i, opt in enumerate(current.options))
-        put_wrapped(btn_line, curses.color_pair(1) | curses.A_BOLD)
+    if current.options is not None and current.multi_select:
+        picked_indices = selected_choices.get(current.id, set()) if selected_choices is not None else set()
+        for i, opt in enumerate(current.options):
+            is_picked = i in picked_indices
+            box = "[x]" if is_picked else "[ ]"
+            prefix = f"[{i + 1}] {box} "
+            opt_attr = (curses.color_pair(1) | curses.A_BOLD) if is_picked else curses.color_pair(1)
+            put_wrapped(f"{prefix}{opt}", opt_attr, subsequent_indent=" " * len(prefix))
+        body.append((2, []))
+        if picked_indices:
+            put_wrapped(
+                f"[Enter] Submit ({len(picked_indices)} selected)",
+                curses.color_pair(1) | curses.A_BOLD,
+            )
+        else:
+            opt_limit = min(len(current.options), 9)
+            key_range = "1" if opt_limit == 1 else f"1-{opt_limit}"
+            put_wrapped(
+                f"[{key_range}] Toggle option{'s' if opt_limit > 1 else ''} · [Enter] Submit",
+                curses.A_DIM,
+            )
+    elif current.options is not None:
+        for i, opt in enumerate(current.options):
+            prefix = f"[{i + 1}] "
+            put_wrapped(f"{prefix}{opt}", curses.color_pair(1) | curses.A_BOLD, subsequent_indent=" " * len(prefix))
     elif current.text_answer:
         parts = ["[Enter] Send reply" if (saved_notes or saved_images) else "[Enter] Type answer", "[n] New note"]
         if saved_notes:
@@ -1235,7 +1276,9 @@ def _draw_tui(
     else:
         edit_hint = " · e: edit" if saved_notes else ""
         scroll_hint = " · ^U/^D: scroll" if scrollable else ""
-        if current.options is not None:
+        if current.options is not None and current.multi_select:
+            footer = f" 1-9: toggle · Enter: submit · n: note{edit_hint} · ^V: img · r: reply alone · d: dismiss · c: copy · a: all{scroll_hint} · q: close "
+        elif current.options is not None:
             footer = f" 1-9: pick · n: note{edit_hint} · ^V: img · r: reply alone · d: dismiss · c: copy · a: all{scroll_hint} · q: close "
         elif current.text_answer:
             footer = f" Enter: reply · n: note{edit_hint} · ^V: img · d: dismiss · c: copy · a: all{scroll_hint} · q/Esc: close "
@@ -1260,6 +1303,7 @@ def _answer(
     item: store.WaitingItem,
     *,
     choice: str | None = None,
+    choices: Sequence[str] = (),
     note: str | None = None,
     notes: Sequence[str] = (),
     note_alone: bool = False,
@@ -1269,7 +1313,12 @@ def _answer(
     the idle agent), then dropping the keys typed meanwhile, which would otherwise answer whichever
     item is selected next."""
     has_notes = note is not None or bool(notes)
-    sending_to = item.route.agent if item.route is not None and choice is not None and not has_notes and not images else None
+    cleaned_choices = tuple(c for c in ([choice, *choices] if choice is not None else list(choices)) if c)
+    sending_to = (
+        item.route.agent
+        if item.route is not None and len(cleaned_choices) == 1 and not has_notes and not images
+        else None
+    )
     if sending_to is None and item.route is None and store.idle_wake_kind(item.pane_id, herdr_session=item.herdr_session) is not None:
         sending_to = "your agent"
     if sending_to is not None:
@@ -1278,7 +1327,15 @@ def _answer(
             stdscr.addnstr(height - 1, 0, f" Sending to {sending_to}…".ljust(width - 1), width - 1, curses.A_DIM)
             stdscr.refresh()
     try:
-        return store.answer_item(item.id, choice=choice, note=note, notes=notes, note_alone=note_alone, images=images)
+        return store.answer_item(
+            item.id,
+            choice=choice,
+            choices=choices,
+            note=note,
+            notes=notes,
+            note_alone=note_alone,
+            images=images,
+        )
     finally:
         with contextlib.suppress(curses.error):
             curses.flushinp()
@@ -1326,6 +1383,10 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         item_id: list(draft_notes) for item_id, (draft_notes, _paths) in saved.items() if draft_notes
     }
     images: dict[str, list[str]] = {item_id: list(paths) for item_id, (_notes, paths) in saved.items() if paths}
+    saved_choice_drafts = store.load_draft_choices()
+    selected_choices: dict[str, set[int]] = {
+        item_id: set(indices) for item_id, indices in saved_choice_drafts.items() if indices
+    }
     flash = ""
     had_items = False
     scroll = 0
@@ -1342,7 +1403,15 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             if notes.get(item_id) or images.get(item_id)
         }
 
+    def choice_draft_snapshot() -> dict[str, tuple[int, ...]]:
+        return {
+            item_id: tuple(sorted(indices))
+            for item_id, indices in selected_choices.items()
+            if indices
+        }
+
     saved_drafts = draft_snapshot()
+    saved_choices = choice_draft_snapshot()
 
     while True:
         orphaned_count = 0
@@ -1403,6 +1472,12 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                     draft_notes, draft_images = current_drafts.get(draft_id, ((), ()))
                     store.save_draft(draft_id, draft_notes, draft_images)
             saved_drafts = current_drafts
+        current_choices = choice_draft_snapshot()
+        if current_choices != saved_choices:
+            for draft_id in saved_choices.keys() | current_choices.keys():
+                if saved_choices.get(draft_id) != current_choices.get(draft_id):
+                    store.save_draft_choices(draft_id, current_choices.get(draft_id, ()))
+            saved_choices = current_choices
         if items and items[selected].id != scroll_id:
             scroll = 0
             scroll_id = items[selected].id
@@ -1421,6 +1496,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             tuple(items),
             selected,
             current_drafts,
+            current_choices,
             show_all,
             pane_id,
             flash,
@@ -1443,12 +1519,14 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                 layout_out=layout,
                 scope_label=scope_label,
                 live_pane_ids=live_pane_ids,
+                selected_choices=selected_choices,
             )
             last_render_key = (
                 stdscr.getmaxyx(),
                 tuple(items),
                 selected,
                 current_drafts,
+                current_choices,
                 show_all,
                 pane_id,
                 flash,
@@ -1605,6 +1683,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             dismissed = store.dismiss_item(current.id)
             notes.pop(current.id, None)
             images.pop(current.id, None)
+            selected_choices.pop(current.id, None)
             flash = f"Dismissed [{current.id}]." if dismissed is not None else f"[{current.id}] is already gone."
             continue
 
@@ -1659,6 +1738,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                             flash=picker_flash,
                             scroll=scroll,
                             note_pick_idx=pick_idx,
+                            selected_choices=selected_choices,
                         )
                         last_picker_key = (
                             stdscr.getmaxyx(),
@@ -1801,6 +1881,7 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
             )
             notes.pop(current.id, None)
             images.pop(current.id, None)
+            selected_choices.pop(current.id, None)
             flash = f"Sent reply [{current.id}] ({mode})."
             continue
 
@@ -1824,6 +1905,28 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
                 notes.pop(current.id, None)
                 images.pop(current.id, None)
                 flash = f"Sent reply [{current.id}] ({mode})."
+            elif current.options is not None and current.multi_select:
+                picked_indices = sorted(
+                    i for i in selected_choices.get(current.id, set()) if 0 <= i < len(current.options)
+                )
+                if not picked_indices:
+                    opt_limit = min(len(current.options), 9)
+                    key_range = "1" if opt_limit == 1 else f"1-{opt_limit}"
+                    flash = f"Toggle at least one option first ({key_range}), or press [r] to reply alone."
+                    continue
+                chosen = tuple(current.options[i] for i in picked_indices)
+                _, _, mode = _answer(
+                    stdscr,
+                    current,
+                    choices=chosen,
+                    notes=tuple(item_notes),
+                    images=tuple(item_images),
+                )
+                notes.pop(current.id, None)
+                images.pop(current.id, None)
+                selected_choices.pop(current.id, None)
+                picked_label = ", ".join(f'"{c}"' for c in chosen)
+                flash = f"Picked {picked_label} [{current.id}] ({mode})."
             elif current.options is not None:
                 choice = current.options[0]
                 _, _, mode = _answer(
@@ -1851,6 +1954,15 @@ def _run_tui(stdscr: curses.window, *, initial_all: bool) -> None:
         if ord("1") <= key <= ord("9") and current.options is not None:
             idx = key - ord("1")
             if idx < len(current.options):
+                if current.multi_select:
+                    picked_set = selected_choices.setdefault(current.id, set())
+                    if idx in picked_set:
+                        picked_set.remove(idx)
+                        if not picked_set:
+                            selected_choices.pop(current.id, None)
+                    else:
+                        picked_set.add(idx)
+                    continue
                 choice = current.options[idx]
                 _, _, mode = _answer(
                     stdscr,
@@ -1876,7 +1988,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ans_p = sub.add_parser("answer", help="Answer an open item.")
     ans_p.add_argument("id", help="Item id.")
-    ans_p.add_argument("--choice", default=None, help="Selected option.")
+    ans_p.add_argument("--choice", action="append", default=[], help="Selected option (repeatable for multi-select).")
     ans_p.add_argument("--note", action="append", default=[], help="Optional note or text answer (repeatable).")
     ans_p.add_argument("--image", action="append", default=[], help="Attach an image file path (repeatable).")
     ans_p.add_argument("--reply", action="store_true", help="Send note or image alone without done.")
@@ -1934,7 +2046,8 @@ def main(argv: list[str] | None = None) -> int:
             if item.detail:
                 print(f"    {item.detail}")
             if item.options:
-                print(f"    options: {', '.join(item.options)}")
+                opt_label = "options (multi)" if item.multi_select else "options"
+                print(f"    {opt_label}: {', '.join(item.options)}")
             watch_line = store.watch_status_line(item)
             if watch_line is not None:
                 print(f"    {watch_line}")
@@ -1944,7 +2057,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             item, _msg, mode = store.answer_item(
                 args.id,
-                choice=args.choice,
+                choices=tuple(args.choice),
                 notes=tuple(args.note),
                 note_alone=bool(args.reply),
                 images=tuple(args.image),

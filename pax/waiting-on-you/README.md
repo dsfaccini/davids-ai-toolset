@@ -40,7 +40,7 @@ command = "python3 /path/to/davids-ai-toolset/antigravity/waiting-on-you/scripts
 ```
 /woy
 /woy list
-/woy answer <id> [--choice "..."] [--note "..."] [--image /path/to/img.png] [--reply]
+/woy answer <id> [--choice "..." ...] [--note "..."] [--image /path/to/img.png] [--reply]
 /woy resolve <id>
 ```
 

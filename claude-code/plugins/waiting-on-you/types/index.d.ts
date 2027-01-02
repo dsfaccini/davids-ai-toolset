@@ -12,6 +12,7 @@ export type WaitingItem = {
   detail?: string
   unblocks?: string
   options?: string[]
+  multiSelect?: boolean
   textAnswer?: boolean
   // When add ran, in ms since the epoch; absent on an item rebuilt from the transcript.
   createdAt?: number
@@ -30,6 +31,8 @@ declare module 'claude-code' {
       items: Shaped<WaitingItem[]>
       // Ids of the items whose dismiss waits for the user's confirmation.
       dismissing: Shaped<string[]>
+      // Selected 0-based option indices per multi-select item id.
+      selections: Shaped<Record<string, number[]>>
     }
   }
 }

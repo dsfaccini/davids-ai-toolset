@@ -34,7 +34,7 @@ The plugin adds a short rule to the system prompt of every session offered `add`
 
 ## Tools
 
-- `mcp__waiting-on-you__add`: `title`, plus optional `detail` (Markdown: the command, link or path), `unblocks` (what the agent does next), either `options` (one button each) or `textAnswer` (the answer is the note field; no done button), `watch` (a background task's id) with `dismissOn` (the exit codes that clear the item), and `route` (needs `options`): `agent`, the herdr agent that asked; `ref`, that agent's own text for the ask; optional `followups`, the instruction sent with each option. Returns the item's id, or refuses a `watch` task that already ended or a `route` without options, `agent` or `ref`.
+- `mcp__waiting-on-you__add`: `title`, plus optional `detail` (Markdown: the command, link or path), `unblocks` (what the agent does next), either `options` (one button per line, plus optional `multiSelect` to toggle multiple options before submitting) or `textAnswer` (the answer is the note field; no done button), `watch` (a background task's id) with `dismissOn` (the exit codes that clear the item), and `route` (needs single-select `options`): `agent`, the herdr agent that asked; `ref`, that agent's own text for the ask; optional `followups`, the instruction sent with each option. Returns the item's id, or refuses a `watch` task that already ended or a `route` without single-select options, `agent` or `ref`.
 - `mcp__waiting-on-you__resolve`: `id`. Removes an item the agent saw done, or no longer needs.
 
 ## Where it shows

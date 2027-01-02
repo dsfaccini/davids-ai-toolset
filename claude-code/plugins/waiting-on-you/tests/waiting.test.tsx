@@ -1007,3 +1007,85 @@ test('restoring open items on session start syncs the herdr token and ignores sy
   expect(herdrCounts).toEqual([2, 1, 0])
   expect(submitted).toEqual(['The user marked done on the "Waiting on you" pane: Two [rst002]'])
 })
+
+test('multiSelect lets the user toggle multiple options and submit them with a note, and refuses route', async ($, on) => {
+  const { submitted } = engine(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const refused = await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_mrte01',
+    title: 'Bad route',
+    options: ['a', 'b'],
+    multiSelect: true,
+    route: ROUTE,
+  })
+  expect(refused.isError).toBe(true)
+  expect(refused.text).toBe('route does not support multiSelect')
+
+  await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_mult01',
+    title: 'Which checks?',
+    options: ['lint', 'typecheck', 'e2e'],
+    multiSelect: true,
+  })
+
+  const pane = await mountPane($)
+  expect((await pane.find({ type: 'Button', key: 'mult01-0' }))?.props.label).toBe('[ ] lint')
+  expect((await pane.find({ type: 'Button', key: 'submit-mult01' }))?.props.label).toBe('submit')
+
+  // Pressing submit with nothing checked does nothing.
+  await pane.press({ key: 'submit-mult01' })
+  expect(submitted).toEqual([])
+
+  // Toggle option 2, option 0, then uncheck and re-check option 2; submit carries note in option order.
+  await pane.press({ key: 'mult01-2' })
+  await pane.press({ key: 'mult01-0' })
+  expect((await pane.find({ type: 'Button', key: 'mult01-0' }))?.props.label).toBe('[x] lint')
+  expect((await pane.find({ type: 'Button', key: 'mult01-1' }))?.props.label).toBe('[ ] typecheck')
+  expect((await pane.find({ type: 'Button', key: 'mult01-2' }))?.props.label).toBe('[x] e2e')
+  expect((await pane.find({ type: 'Button', key: 'submit-mult01' }))?.props.label).toBe('submit (2)')
+  await pane.input({ key: 'note-mult01', text: 'skip slow suite', kind: 'change' })
+  await pane.press({ key: 'submit-mult01' })
+
+  expect(submitted).toEqual([
+    'The user picked "lint", "e2e" on the "Waiting on you" pane: Which checks? [mult01]\nNote: skip slow suite',
+  ])
+  await pane.unmount()
+})
+
+test('a transcript replay drops answered multiSelect items and preserves multiSelect on open items', async ($, on) => {
+  const messages: TestMessage[] = [
+    {
+      role: 'assistant',
+      text: '',
+      toolUses: [
+        {
+          tool_use_id: 'toolu_0000msd001',
+          tool: 'mcp__waiting-on-you__add',
+          input: { title: 'Answered multi', options: ['a', 'b'], multiSelect: true },
+        },
+        {
+          tool_use_id: 'toolu_0000mso001',
+          tool: 'mcp__waiting-on-you__add',
+          input: { title: 'Open multi', options: ['x', 'y'], multiSelect: true },
+        },
+      ],
+    },
+    {
+      role: 'user',
+      text: 'The user picked "a", "b" on the "Waiting on you" pane: Answered multi [msd001]',
+      toolUses: [],
+    },
+  ]
+
+  engine(on, { sessionId: 'replay-multi', messages })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const pane = await mountPane($)
+  expect(await pane.find({ type: 'Text', text: /Answered multi/ })).toBeUndefined()
+  expect((await pane.find({ type: 'Button', key: 'mso001-0' }))?.props.label).toBe('[ ] x')
+  expect(await pane.find({ type: 'Button', key: 'submit-mso001' })).toBeDefined()
+  await pane.unmount()
+})

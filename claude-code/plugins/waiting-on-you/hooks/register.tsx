@@ -16,6 +16,9 @@ const items = atom({ plugin: 'waiting-on-you', key: 'items' }, [], {
 const dismissing = atom({ plugin: 'waiting-on-you', key: 'dismissing' }, [], {
   shape: 'dismissing-1',
 })
+const selections = atom({ plugin: 'waiting-on-you', key: 'selections' }, {}, {
+  shape: 'selections-1',
+})
 // What the user has typed in each item's note field, by item id. It is not in
 // $.state, where reading it while drawing would redraw the pane on each key.
 const drafts = new Map<string, string>()
@@ -136,6 +139,7 @@ const toItem = (id: string, input: Readonly<Record<string, unknown>>): WaitingIt
     return undefined
   }
   const options = texts(input.options)
+  const multiSelect = options !== undefined && input.multiSelect === true ? true : undefined
   const watch = text(input.watch)
   const dismissOn = Array.isArray(input.dismissOn) ? input.dismissOn.filter(Number.isInteger) : []
 
@@ -145,10 +149,11 @@ const toItem = (id: string, input: Readonly<Record<string, unknown>>): WaitingIt
     detail: text(input.detail),
     unblocks: text(input.unblocks),
     options,
+    multiSelect,
     textAnswer: options === undefined && input.textAnswer === true ? true : undefined,
     watch,
     dismissOn: watch !== undefined && dismissOn.length > 0 ? dismissOn : undefined,
-    route: toRoute(input.route, options),
+    route: multiSelect === true ? undefined : toRoute(input.route, options),
   }
 }
 
@@ -386,6 +391,20 @@ const syncHerdr = async ($: EngineInterface, openCount: number): Promise<void> =
   }
 }
 
+const toggleSelection = async ($: EngineInterface, id: string, index: number): Promise<void> => {
+  await update($, selections, current => {
+    const existing = current[id] ?? []
+    const nextList = existing.includes(index)
+      ? existing.filter(one => one !== index)
+      : [...existing, index].sort((a, b) => a - b)
+    if (nextList.length === 0) {
+      const { [id]: _removed, ...rest } = current
+      return rest
+    }
+    return { ...current, [id]: nextList }
+  })
+}
+
 // Takes an item off the pane, and closes the pane when it held the last one.
 // False when the item was gone already, as on a second press before the redraw.
 const take = async ($: EngineInterface, id: string): Promise<boolean> => {
@@ -402,6 +421,13 @@ const take = async ($: EngineInterface, id: string): Promise<boolean> => {
     },
     { lasts: 'transcript' },
   )
+  await update($, selections, current => {
+    if (!(id in current)) {
+      return current
+    }
+    const { [id]: _removed, ...rest } = current
+    return rest
+  })
   await setDraft($, id, '')
   if (isTaken) {
     await syncHerdr($, remainingCount)
@@ -487,26 +513,33 @@ const saveLongNote = async ($: EngineInterface, item: WaitingItem, note: string)
   }
 }
 
-const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, typed?: string) => {
+const finish = async ($: EngineInterface, item: WaitingItem, choice?: string | readonly string[], typed?: string) => {
+  const chosen = choice === undefined ? [] : typeof choice === 'string' ? [choice] : [...choice]
   const note = text(typed ?? drafts.get(item.id))
-  if (choice === undefined && note === undefined && (typed !== undefined || item.textAnswer === true)) {
+  if (item.multiSelect === true && chosen.length === 0 && typed === undefined) {
+    return
+  }
+  if (chosen.length === 0 && note === undefined && (typed !== undefined || item.textAnswer === true)) {
     return
   }
   if (!(await take($, item.id))) {
     return
   }
+  const singleChoice = chosen.length === 1 ? chosen[0] : undefined
   const { route } = item
   const why =
     route === undefined
       ? undefined
-      : choice === undefined
+      : chosen.length === 0
         ? 'the user answered without picking an option'
-        : note !== undefined
-          ? 'the user added a note'
-          : await relay($, item, route, choice)
-  if (route !== undefined && choice !== undefined && why === undefined) {
+        : singleChoice === undefined
+          ? 'the user picked multiple options'
+          : note !== undefined
+            ? 'the user added a note'
+            : await relay($, item, route, singleChoice)
+  if (route !== undefined && singleChoice !== undefined && why === undefined) {
     asideNotes.push(
-      `waiting-on-you: the user picked "${choice}" on the item "${item.title}" [${item.id}]; woy-relay delivered it to ${route.agent}.`,
+      `waiting-on-you: the user picked "${singleChoice}" on the item "${item.title}" [${item.id}]; woy-relay delivered it to ${route.agent}.`,
     )
     await remember($, item.id)
     return
@@ -521,12 +554,13 @@ const finish = async ($: EngineInterface, item: WaitingItem, choice?: string, ty
     note === undefined ? undefined : savedNote !== undefined ? `Note: ${savedNote}.` : `Note: ${note}`
   const replyLine = savedNote !== undefined ? `Reply ${savedNote}.` : note
   const head = `on the "${TITLE}" pane: ${item.title} [${item.id}]`
+  const picked = chosen.map(one => `"${one}"`).join(', ')
   const lines =
-    choice === undefined
+    chosen.length === 0
       ? typed !== undefined || item.textAnswer === true
         ? [`The user replied ${head}`, replyLine]
         : [`The user marked done ${head}`, noteLine]
-      : [`The user picked "${choice}" ${head}`, noteLine]
+      : [`The user picked ${picked} ${head}`, noteLine]
   const routed = route && why && `Routed to ${route.agent}, not relayed: ${why}.`
   // This plugin's own prompt skips its prompt.submit hook, so the lines waiting for
   // the next prompt go in its text.
@@ -615,7 +649,7 @@ export const register: Register = on => {
         'Use it for anything you need from the user that does not block you right now: run a command, approve or merge something, plug in a device, pick between options, give a value.',
         'Chat text scrolls away while you keep working; the pane keeps the item in view until the user answers it.',
         'Use AskUserQuestion instead only when you cannot continue without the answer.',
-        'Each option is a button. Without options or textAnswer, the item has a done button.',
+        'Each option is a button; set multiSelect to let the user toggle multiple options before submitting. Without options or textAnswer, the item has a done button.',
         'Every item also has a note field: the user can add a note to a button, or answer with the note alone.',
         'A prompt tells you when the user answers, with the answer.',
         'Never ask for a secret this way: the answer lands in the transcript.',
@@ -642,7 +676,11 @@ export const register: Register = on => {
           options: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Choices the user picks one of.',
+            description: 'Choices the user picks one of (or multiple when multiSelect is true).',
+          },
+          multiSelect: {
+            type: 'boolean',
+            description: 'Allow the user to pick multiple options before submitting. Ignored when options are omitted.',
           },
           textAnswer: {
             type: 'boolean',
@@ -759,6 +797,9 @@ export const register: Register = on => {
     if (item === undefined) {
       return { deny: 'title is required' }
     }
+    if (e.route !== undefined && item.multiSelect === true) {
+      return { deny: 'route does not support multiSelect' }
+    }
     if (e.route !== undefined && item.route === undefined) {
       return { deny: 'route needs options, and an agent and a ref that are not empty' }
     }
@@ -835,6 +876,7 @@ export const register: Register = on => {
     const { Box, Button, Input, Markdown, Text } = $.ui.resolve(e)
     const list = await read($, items)
     const confirming = await read($, dismissing)
+    const selectedMap = await read($, selections)
     // A dialog holds the keyboard, so an Input gets no keys: what the user types
     // there goes to the dialog, where a digit picks an option.
     const Client =
@@ -885,16 +927,51 @@ export const register: Register = on => {
                 />
               </Box>
             )}
-            {!confirming.includes(item.id) && (
-              <Box flexWrap="wrap" columnGap={1}>
-                {(item.options ?? (item.textAnswer === true ? [] : [undefined])).map((option, i) => (
+            {!confirming.includes(item.id) && item.options !== undefined && item.multiSelect === true && (
+              <Box flexDirection="column">
+                {item.options.map((option, i) => {
+                  const picked = selectedMap[item.id] ?? []
+                  const isChecked = picked.includes(i)
+                  return (
+                    <Button
+                      key={`${item.id}-${i}`}
+                      label={`${isChecked ? '[x]' : '[ ]'} ${option}`}
+                      variant={isChecked ? 'primary' : undefined}
+                      onPress={() => toggleSelection($, item.id, i)}
+                    />
+                  )
+                })}
+                <Button
+                  key={`submit-${item.id}`}
+                  label={
+                    (selectedMap[item.id]?.length ?? 0) > 0
+                      ? `submit (${selectedMap[item.id]?.length})`
+                      : 'submit'
+                  }
+                  variant="primary"
+                  onPress={() => {
+                    const picked = (selectedMap[item.id] ?? [])
+                      .map(idx => item.options?.[idx])
+                      .filter((opt): opt is string => opt !== undefined)
+                    return finish($, item, picked)
+                  }}
+                />
+              </Box>
+            )}
+            {!confirming.includes(item.id) && item.options !== undefined && item.multiSelect !== true && (
+              <Box flexDirection="column">
+                {item.options.map((option, i) => (
                   <Button
-                    key={option === undefined ? item.id : `${item.id}-${i}`}
-                    label={option ?? 'done'}
-                    variant={option === undefined ? 'primary' : undefined}
+                    key={`${item.id}-${i}`}
+                    label={option}
                     onPress={() => finish($, item, option)}
                   />
                 ))}
+              </Box>
+            )}
+            {!confirming.includes(item.id) && item.options === undefined && item.textAnswer !== true && (
+              <Box flexWrap="wrap" columnGap={1}>
+                <Button key={item.id} label="done" variant="primary" onPress={() => finish($, item, undefined)} />
               </Box>
             )}
             {confirming.includes(item.id) ? undefined : Client === undefined ? (

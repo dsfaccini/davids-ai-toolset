@@ -642,5 +642,33 @@ class PaxWaitingOnYouTest(unittest.TestCase):
         )
         self.assertIn("watch stopped", cmd.handler(["list"]))
 
+    def test_multi_select_add_route_rejection_and_woy_answer(self) -> None:
+        plugin, received = self._plugin()
+        add_fn = self._tool(plugin, "waiting_on_you_add")
+        cmd = plugin.get_commands()[0]
+
+        rejected = add_fn(
+            title="Pick regions",
+            options=["fsn1", "hel1"],
+            multi_select=True,
+            route={"agent": "ops", "ref": "pick regions"},
+        )
+        self.assertIn("Not added:", rejected)
+        self.assertIn("multiSelect", rejected)
+
+        added = add_fn(title="Pick regions", options=["fsn1", "hel1", "nbg1"], multi_select=True)
+        item_id = added.split("Added as ")[1].split(".")[0]
+        self.assertIn("options (multi): fsn1, hel1, nbg1", cmd.handler(["list"]))
+
+        ans = asyncio.run(
+            cmd.handler(["answer", item_id, "--choice", "fsn1", "--choice", "nbg1", "--note", "EU"])
+        )
+        self.assertIn(f"Answered [{item_id}]", ans)
+        self.assertEqual(len(received), 1)
+        self.assertEqual(
+            received[0][0],
+            f'The user picked "fsn1", "nbg1" on the "Waiting on you" pane: Pick regions [{item_id}]\nNote: EU',
+        )
+
 if __name__ == "__main__":
     unittest.main()

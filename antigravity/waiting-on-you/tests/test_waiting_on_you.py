@@ -2966,6 +2966,202 @@ class WaitingOnYouTest(unittest.TestCase):
             self.assertEqual(calls[0][1], 2)
             self.assertIs(type(calls[0][1]), int)
 
+    def test_options_render_one_per_line(self) -> None:
+        store.add_item(
+            title="Pick deploy target",
+            options=("Staging", "Production", "Canary"),
+            conversation_id="conv-opt-lines",
+        )
+        win = self._run_fake_tui([ord("q")])
+        opt1_entries = [t for t in win.texts if "[1] Staging" in t]
+        opt2_entries = [t for t in win.texts if "[2] Production" in t]
+        opt3_entries = [t for t in win.texts if "[3] Canary" in t]
+        self.assertEqual(opt1_entries, ["[1] Staging"])
+        self.assertEqual(opt2_entries, ["[2] Production"])
+        self.assertEqual(opt3_entries, ["[3] Canary"])
+
+    def test_multi_select_store_mcp_cli_and_route_rejection(self) -> None:
+        tools = mcp_server.tools_for(codex=False)
+        add_props = tools[0]["inputSchema"]["properties"]
+        self.assertIn("multiSelect", add_props)
+
+        bad_route = mcp_server.handle_tool_call(
+            "add",
+            {
+                "title": "Pick regions",
+                "options": ["fsn1", "hel1"],
+                "multiSelect": True,
+                "route": {"agent": "ops", "ref": "pick regions"},
+            },
+        )
+        self.assertTrue(bad_route.get("isError"))
+        self.assertIn("multiSelect", str(bad_route["content"][0]["text"]))
+
+        ok = mcp_server.handle_tool_call(
+            "add",
+            {
+                "title": "Pick regions",
+                "options": ["fsn1", "hel1", "nbg1"],
+                "multiSelect": True,
+            },
+        )
+        self.assertFalse(ok.get("isError"))
+        items = store.list_items(all_panes=True)
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertTrue(item.multi_select)
+        self.assertEqual(item.options, ("fsn1", "hel1", "nbg1"))
+
+        # Empty answer on multi-select raises ValueError unless note_alone is used.
+        with self.assertRaises(ValueError):
+            store.format_answer_message(item)
+
+        # Single choice keeps identical format; multiple choices are comma-separated quoted items.
+        self.assertEqual(
+            store.format_answer_message(item, choices=("hel1",)),
+            f'The user picked "hel1" on the "Waiting on you" pane: Pick regions [{item.id}]',
+        )
+        self.assertEqual(
+            store.format_answer_message(item, choices=("fsn1", "nbg1"), note="EU only"),
+            f'The user picked "fsn1", "nbg1" on the "Waiting on you" pane: Pick regions [{item.id}]\nNote: EU only',
+        )
+
+        # CLI list marks multi-select and CLI answer accepts repeatable --choice.
+        listed = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "popup.py"), "list", "--all"],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=10,
+            check=True,
+        )
+        self.assertIn("options (multi): fsn1, hel1, nbg1", listed.stdout)
+
+        answered = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "popup.py"),
+                "answer",
+                item.id,
+                "--choice",
+                "fsn1",
+                "--choice",
+                "nbg1",
+                "--note",
+                "after tests",
+            ],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=10,
+            check=True,
+        )
+        self.assertIn(f"Answered [{item.id}]", answered.stdout)
+        [pending] = store.drain_pending_answers(pane_id=item.pane_id, conversation_id=item.conversation_id)
+        self.assertEqual(
+            pending.text,
+            f'The user picked "fsn1", "nbg1" on the "Waiting on you" pane: Pick regions [{item.id}]\nNote: after tests',
+        )
+
+    def test_tui_multi_select_toggle_draft_persistence_and_submit(self) -> None:
+        item = store.add_item(
+            title="Enable checks",
+            options=("lint", "typecheck", "e2e"),
+            multi_select=True,
+            conversation_id="conv-multi-tui",
+        )
+        # Enter with nothing selected refuses to submit; toggling 3 then 1 and quitting persists draft choices.
+        win1 = self._run_fake_tui([ord("\n"), ord("3"), ord("1"), ord("q")])
+        joined1 = "\n".join(win1.texts)
+        self.assertIn("[1] [ ] lint", joined1)
+        self.assertIn("[3] [x] e2e", joined1)
+        self.assertIn("Toggle at least one option first", joined1)
+        self.assertEqual(store.drain_pending_answers(conversation_id="conv-multi-tui"), [])
+        self.assertEqual(store.load_draft_choices(), {item.id: (0, 2)})
+
+        # Reopening restores [x] on options 1 and 3; pressing 3 unchecks it, pressing 2 checks it, Enter submits in order.
+        win2 = self._run_fake_tui(
+            [ord("3"), ord("2"), ord("n"), ord("\n")],
+            wch_events=[*"fast first", "\n"],
+        )
+        joined2 = "\n".join(win2.texts)
+        self.assertIn("[1] [x] lint", joined2)
+        self.assertIn("[2] [x] typecheck", joined2)
+        self.assertIn("[3] [ ] e2e", joined2)
+        self.assertIn("[Enter] Submit (2 selected)", joined2)
+
+        [pending] = store.drain_pending_answers(conversation_id="conv-multi-tui")
+        self.assertEqual(
+            pending.text,
+            f'The user picked "lint", "typecheck" on the "Waiting on you" pane: Enable checks [{item.id}]\nNote: fast first',
+        )
+        self.assertEqual(store.load_draft_choices(), {})
+
+    def test_pty_vertical_options_and_multi_select_submit(self) -> None:
+        item = store.add_item(
+            title="Select checks",
+            options=("Unit tests", "Lint pass", "Build"),
+            multi_select=True,
+            conversation_id="conv-pty-multi",
+        )
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPTS_DIR / "popup.py")],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        captured = bytearray()
+
+        def drain(wait_s: float) -> None:
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master_fd], [], [], 0.05)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master_fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                captured.extend(chunk)
+
+        try:
+            drain(0.5)
+            os.write(master_fd, b"1")
+            drain(0.2)
+            os.write(master_fd, b"3")
+            drain(0.2)
+            os.write(master_fd, b"\r")
+            drain(0.4)
+            rc = proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            os.close(master_fd)
+
+        self.assertEqual(rc, 0)
+        rendered = captured.decode("utf-8", errors="replace")
+        self.assertIn("[1] [ ] Unit tests\n", rendered)
+        self.assertIn("[2] [ ] Lint pass\n", rendered)
+        self.assertIn("[3] [ ] Build\n", rendered)
+        self.assertIn("[1] [x] Unit tests", rendered)
+        self.assertIn("[3] [x] Build", rendered)
+        self.assertIn("[Enter] Submit (1 selected)", rendered)
+        [pending] = store.drain_pending_answers(conversation_id="conv-pty-multi")
+        self.assertEqual(
+            pending.text,
+            f'The user picked "Unit tests", "Build" on the "Waiting on you" pane: Select checks [{item.id}]',
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

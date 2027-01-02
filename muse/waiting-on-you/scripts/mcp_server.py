@@ -51,7 +51,8 @@ def tools_for(codex: bool) -> list[dict[str, object]]:
             "description": (
                 f'Put an action or question on the "{store.TITLE}" list and keep working. '
                 "Use it when you can make progress while the user acts or answers. "
-                "Options become buttons. Without options or textAnswer, the item has a done action. "
+                "Options become buttons; set multiSelect to let the user pick multiple options before submitting. "
+                "Without options or textAnswer, the item has a done action. "
                 "With markdown, detail renders as Markdown in the pane; without it, detail shows as written. "
                 "The user can add a note to any answer. Never ask for a secret because replies enter the transcript. "
                 "Call resolve if the item is done or stops mattering. "
@@ -76,7 +77,11 @@ def tools_for(codex: bool) -> list[dict[str, object]]:
                     "options": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Choices the user picks one of.",
+                        "description": "Choices the user picks one of (or multiple when multiSelect is true).",
+                    },
+                    "multiSelect": {
+                        "type": "boolean",
+                        "description": "Allow the user to pick multiple options before submitting. Ignored when options are omitted.",
                     },
                     "textAnswer": {
                         "type": "boolean",
@@ -178,6 +183,7 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
         if title is None:
             return _text_result("title is required", is_error=True)
         options = store.clean_texts(arguments.get("options"))
+        multi_select = options is not None and arguments.get("multiSelect") is True
         text_answer = options is None and arguments.get("textAnswer") is True
         if codex and ("watch" in arguments or "dismissOn" in arguments):
             return _text_result("Codex items do not support background watches.", is_error=True)
@@ -194,7 +200,9 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
             return _text_result("dismissOn must be a non-empty list of exit codes 0-255", is_error=True)
         if dismiss_on is not None and watch is None:
             return _text_result("dismissOn needs watch", is_error=True)
-        route = store.clean_route(arguments.get("route"), options)
+        if arguments.get("route") is not None and multi_select:
+            return _text_result(store.ROUTE_MULTI_SELECT_ERROR, is_error=True)
+        route = store.clean_route(arguments.get("route"), options, multi_select=multi_select)
         if arguments.get("route") is not None and route is None:
             return _text_result(store.ROUTE_ERROR, is_error=True)
         poller = _watch_poller() if watch is not None else None
@@ -221,6 +229,7 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
             detail=store.clean_text(arguments.get("detail")),
             unblocks=store.clean_text(arguments.get("unblocks")),
             options=options,
+            multi_select=multi_select,
             text_answer=text_answer,
             markdown=arguments.get("markdown") is True,
             conversation_id=conv_arg,

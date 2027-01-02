@@ -83,8 +83,8 @@ The selected item opens with the local date and time it was added, to the minute
 
 - `↑`/`↓` or `j`/`k`: select item (or scroll the body line-by-line when only one item is shown; trackpad/wheel uses alternate scroll `?1007h` so unmodified drag-select and double-click URL selection stay intact)
 - `Ctrl+D`/`Ctrl+U`, `PgUp`/`PgDn`, `Shift+↑`/`Shift+↓`, or `J`/`K`: scroll the selected item's detail when it runs past the pane
-- `Enter`: mark done (or pick first option; on a text-answer item, submit saved notes/images or prompt for a single answer when none are saved)
-- `1`-`9`: pick numbered option
+- `Enter`: mark done (or pick first option on single-select; submit toggled options on multi-select; on a text-answer item, submit saved notes/images or prompt for a single answer when none are saved)
+- `1`-`9`: pick numbered option (or toggle checkbox on multi-select items; options render one per line)
 - `n`: add a new saved note without sending (repeatable for multiple notes, including on text-answer items); while typing, `Ctrl+V` attaches a clipboard image and `Option+Backspace` (Esc then DEL) deletes a word. Pasted or dictated text stays in the note with its line breaks as spaces: the TUI turns on bracketed paste, and reads a line break followed at once by more input as text, not Enter. A paste in the item list is ignored.
 - `e`: edit a saved note (edits directly when there is one; with 2+ notes, opens a quick picker where `1`-`9` or `↑`/`↓` + `Enter` edits, `d`/`Backspace` deletes, and `Esc` cancels). Clearing a note's text and pressing `Enter` deletes it. Multiple notes are sent to the agent as a bulleted list (`Notes:` / `- ...`).
 - `Ctrl+V`: attach a clipboard image to the selected item (via `cc-clip paste`, `pngpaste`, `wl-paste`, or `xclip`)
@@ -100,7 +100,7 @@ The selected item opens with the local date and time it was added, to the minute
 
 ```sh
 python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py list --all
-python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py answer <id> [--choice "..."] [--note "..."] [--image /path/to/img.png]
+python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py answer <id> [--choice "..." ...] [--note "..."] [--image /path/to/img.png]
 python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py resolve <id>
 python3 ~/.gemini/config/plugins/waiting-on-you/scripts/popup.py reconcile
 ```
