@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
+import errno
 import fcntl
 import json
 import logging
@@ -547,6 +549,27 @@ def _locked_state(now: float | None = None) -> Iterator[tuple[Path, StoreState]]
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+@contextlib.contextmanager
+def _try_locked_state(now: float | None = None) -> Iterator[tuple[Path, StoreState] | None]:
+    path = state_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if isinstance(exc, BlockingIOError) or exc.errno in (errno.EACCES, errno.EAGAIN):
+                yield None
+                return
+            raise
+        try:
+            current_time = time.time() if now is None else now
+            state = _load_unlocked(path, current_time)
+            yield path, state
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def current_herdr_session(environ: Mapping[str, str] | None = None) -> str | None:
     """Return the active herdr session name from HERDR_SESSION or HERDR_SOCKET_PATH, else None."""
     env = os.environ if environ is None else environ
@@ -645,6 +668,69 @@ def _herdr_bin() -> str | None:
     return shutil.which("herdr")
 
 
+@dataclass
+class _HerdrBudget:
+    timeout: float
+    tripped: bool = False
+
+
+_HERDR_BUDGET: contextvars.ContextVar[_HerdrBudget | None] = contextvars.ContextVar(
+    "waiting_on_you_herdr_budget",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def herdr_budget(*, timeout: float) -> Iterator[None]:
+    """Scope a tighter timeout and timeout circuit breaker for `herdr` CLI calls in this context."""
+    token = _HERDR_BUDGET.set(_HerdrBudget(timeout=timeout))
+    try:
+        yield
+    finally:
+        _HERDR_BUDGET.reset(token)
+
+
+def _run_herdr(cmd: list[str]) -> subprocess.CompletedProcess[str] | None:
+    budget = _HERDR_BUDGET.get()
+    if budget is not None and budget.tripped:
+        return None
+    timeout: int | float = budget.timeout if budget is not None else 2
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        if budget is not None:
+            budget.tripped = True
+        return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _run_herdr_quiet(cmd: list[str]) -> None:
+    budget = _HERDR_BUDGET.get()
+    if budget is not None and budget.tripped:
+        return
+    timeout: int | float = budget.timeout if budget is not None else 2
+    try:
+        subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        if budget is not None:
+            budget.tripped = True
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def sync_herdr_pane(
     pane_id: str | None,
     open_count: int,
@@ -662,16 +748,7 @@ def sync_herdr_pane(
         cmd.extend(["--token", f"{HERDR_TOKEN}={open_count}"])
     else:
         cmd.extend(["--clear-token", HERDR_TOKEN])
-    try:
-        subprocess.run(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
+    _run_herdr_quiet(cmd)
 
 
 def _sync_herdr_pane_compat(pane_id: str | None, open_count: int, herdr_session: str | None) -> None:
@@ -717,6 +794,7 @@ def record_pane_session_if_changed(
     cwd: str | None = None,
     *,
     herdr_session: str | None = None,
+    nonblocking: bool = False,
 ) -> None:
     """Fast-path pane_sessions registration for statusline renders: writes only when mapping or sync count changes."""
     cleaned_pane = clean_text(pane_id)
@@ -762,7 +840,13 @@ def record_pane_session_if_changed(
                                 expected_count += 1
                     if not needs_item_heal and existing.get("syncedCount") == str(expected_count):
                         return
-    record_pane_session(cleaned_pane, cleaned_conv, cleaned_cwd, herdr_session=resolved_session)
+    record_pane_session(
+        cleaned_pane,
+        cleaned_conv,
+        cleaned_cwd,
+        herdr_session=resolved_session,
+        nonblocking=nonblocking,
+    )
 
 
 def record_pending_tool_call(
@@ -819,6 +903,7 @@ def record_pane_session(
     cwd: str | None,
     *,
     herdr_session: str | None = None,
+    nonblocking: bool = False,
 ) -> int:
     """Record active session for pane_id and return current open count for this session/pane."""
     cleaned_pane = clean_text(pane_id)
@@ -826,7 +911,8 @@ def record_pane_session(
     cleaned_cwd = clean_text(cwd)
     resolved_session = clean_text(herdr_session) or current_herdr_session()
     old_panes_to_sync: dict[tuple[str, str | None], int] = {}
-    with _locked_state() as (path, state):
+
+    def _apply(path: Path, state: StoreState) -> int:
         if cleaned_pane is not None and cleaned_conv is not None:
             migrated_from: set[tuple[str, str | None]] = set()
             updated_items: list[WaitingItem] = []
@@ -902,6 +988,17 @@ def record_pane_session(
                     state.pane_sessions.pop(cleaned_pane, None)
         _stop_orphaned_watches(state, time.time())
         _save_unlocked(path, state)
+        return open_count
+
+    if nonblocking:
+        with _try_locked_state() as locked:
+            if locked is None:
+                return 0
+            path, state = locked
+            open_count = _apply(path, state)
+    else:
+        with _locked_state() as (path, state):
+            open_count = _apply(path, state)
     for (old_pane, old_sess), old_count in old_panes_to_sync.items():
         _sync_herdr_pane_compat(old_pane, old_count, old_sess)
     _sync_herdr_pane_compat(cleaned_pane, open_count, resolved_session)
@@ -1073,26 +1170,73 @@ def resolve_conversation_items(conversation_id: str) -> int:
     return removed_count
 
 
+def _filter_items(
+    items: list[WaitingItem],
+    *,
+    pane_id: str | None,
+    conversation_id: str | None,
+    all_panes: bool,
+    resolved_session: str | None,
+) -> list[WaitingItem]:
+    if all_panes:
+        return list(items)
+    matched: list[WaitingItem] = []
+    for item in items:
+        if conversation_id is not None and item.conversation_id == conversation_id:
+            matched.append(item)
+        elif _same_pane(item.pane_id, item.herdr_session, pane_id, resolved_session):
+            matched.append(item)
+    return matched
+
+
+def _has_orphaned_watch(state: StoreState) -> bool:
+    checked: set[str | None] = set()
+    for item in state.items:
+        if item.watch_state != WATCH_RUNNING or item.watch_owner in checked:
+            continue
+        checked.add(item.watch_owner)
+        if not _owner_alive(item.watch_owner):
+            return True
+    return False
+
+
 def list_items(
     *,
     pane_id: str | None = None,
     conversation_id: str | None = None,
     all_panes: bool = False,
     herdr_session: str | None = None,
+    nonblocking: bool = False,
 ) -> list[WaitingItem]:
     resolved_session = clean_text(herdr_session) or current_herdr_session()
+    if nonblocking:
+        now = time.time()
+        path = state_file_path()
+        state = _load_unlocked(path, now)
+        if _has_orphaned_watch(state):
+            with _try_locked_state(now) as locked:
+                if locked is not None:
+                    locked_path, locked_state = locked
+                    if _stop_orphaned_watches(locked_state, now):
+                        _save_unlocked(locked_path, locked_state)
+                    state = locked_state
+        return _filter_items(
+            state.items,
+            pane_id=pane_id,
+            conversation_id=conversation_id,
+            all_panes=all_panes,
+            resolved_session=resolved_session,
+        )
     with _locked_state() as (path, state):
         if _stop_orphaned_watches(state, time.time()):
             _save_unlocked(path, state)
-        if all_panes:
-            return list(state.items)
-        matched: list[WaitingItem] = []
-        for item in state.items:
-            if conversation_id is not None and item.conversation_id == conversation_id:
-                matched.append(item)
-            elif _same_pane(item.pane_id, item.herdr_session, pane_id, resolved_session):
-                matched.append(item)
-        return matched
+        return _filter_items(
+            state.items,
+            pane_id=pane_id,
+            conversation_id=conversation_id,
+            all_panes=all_panes,
+            resolved_session=resolved_session,
+        )
 
 
 def load_drafts() -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
@@ -1206,17 +1350,8 @@ def _herdr_pane_agent(
     if herdr is None:
         return None
     resolved_session = clean_text(herdr_session) or current_herdr_session()
-    try:
-        proc = subprocess.run(
-            [herdr, *_herdr_session_args(resolved_session), "agent", "get", pane_id],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
+    proc = _run_herdr([herdr, *_herdr_session_args(resolved_session), "agent", "get", pane_id])
+    if proc is None or proc.returncode != 0:
         return None
     try:
         parsed: object = json.loads(proc.stdout)
@@ -1236,17 +1371,8 @@ def _herdr_live_agents(*, herdr_session: str | None = None) -> list[dict[str, ob
     if herdr is None:
         return []
     resolved_session = clean_text(herdr_session) or current_herdr_session()
-    try:
-        proc = subprocess.run(
-            [herdr, *_herdr_session_args(resolved_session), "agent", "list"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if proc.returncode != 0:
+    proc = _run_herdr([herdr, *_herdr_session_args(resolved_session), "agent", "list"])
+    if proc is None or proc.returncode != 0:
         return []
     try:
         parsed: object = json.loads(proc.stdout)
@@ -1273,17 +1399,8 @@ def _herdr_running_sessions() -> list[str]:
     herdr = _herdr_bin()
     if herdr is None:
         return []
-    try:
-        proc = subprocess.run(
-            [herdr, "session", "list", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if proc.returncode != 0:
+    proc = _run_herdr([herdr, "session", "list", "--json"])
+    if proc is None or proc.returncode != 0:
         return []
     try:
         parsed: object = json.loads(proc.stdout)
@@ -1435,15 +1552,8 @@ def canonical_herdr_pane(
     if herdr is None:
         return cleaned
     resolved_session = clean_text(herdr_session) or current_herdr_session()
-    try:
-        proc = subprocess.run(
-            [herdr, *_herdr_session_args(resolved_session), "pane", "get", cleaned],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+    proc = _run_herdr([herdr, *_herdr_session_args(resolved_session), "pane", "get", cleaned])
+    if proc is None:
         return cleaned
     if proc.returncode != 0:
         return None
@@ -1538,8 +1648,7 @@ def resolve_pane_context_for_conversation(
     if conv is None:
         return pane, session if pane is not None else None
 
-    with _locked_state() as (_path, state):
-        sessions = dict(state.pane_sessions)
+    sessions = dict(_load_unlocked(state_file_path(), time.time()).pane_sessions)
 
     matched_recorded: list[tuple[str, str | None]] = []
     for pane_key, entry in sessions.items():
@@ -1675,7 +1784,7 @@ def reconcile_herdr_state(
     has_default_scope = None in checked_sessions or "default" in checked_sessions
     default_sess_token: str | None = "default" if "default" in checked_sessions else None
 
-    agent_by_key: dict[str, tuple[str, str | None, dict[str, object]]] = {}
+    agent_by_key: dict[str, tuple[str, str | None, dict[str, object], str | None]] = {}
     conv_live_in_grouped: dict[str, tuple[str, str | None]] = {}
     for sess, agents in grouped.items():
         for agent in agents:
@@ -1683,8 +1792,8 @@ def reconcile_herdr_state(
             if agent_pane is None:
                 continue
             k = pane_session_key(agent_pane, sess)
-            agent_by_key[k] = (agent_pane, sess, agent)
             aconv = _agent_session_value(agent)
+            agent_by_key[k] = (agent_pane, sess, agent, aconv)
             if aconv is not None and aconv not in conv_live_in_grouped:
                 conv_live_in_grouped[aconv] = (agent_pane, sess)
 
@@ -1698,6 +1807,50 @@ def reconcile_herdr_state(
             return has_default_scope
         return raw_sess in checked_sessions
 
+    snap = _load_unlocked(state_file_path(), time.time())
+    root_conv_cache: dict[str, str | None] = {}
+    canonical_cache: dict[tuple[str, str | None], str | None] = {}
+
+    def _cached_root_conv(rec_conv: str | None) -> str | None:
+        if rec_conv is None:
+            return None
+        if rec_conv not in root_conv_cache:
+            root_conv_cache[rec_conv] = agy_root_conversation_id(rec_conv)
+        return root_conv_cache[rec_conv]
+
+    def _cached_canonical_pane(pane_id: str, eff_sess: str | None) -> str | None:
+        cache_key = (pane_id, eff_sess)
+        if cache_key not in canonical_cache:
+            canonical_cache[cache_key] = _canonical_herdr_pane_compat(pane_id, eff_sess)
+        return canonical_cache[cache_key]
+
+    # Precompute root-conversation lookups and `herdr pane get` canonicalization outside LOCK_EX
+    # from an atomic snapshot so concurrent readers/writers never stall behind external I/O.
+    for pane_key, entry in snap.pane_sessions.items():
+        raw_pane, raw_sess = split_pane_session_key(pane_key, entry)
+        rec_conv = clean_text(entry.get("conversationId"))
+        root_conv = _cached_root_conv(rec_conv)
+        if raw_sess is None and root_conv is not None and root_conv in conv_live_in_grouped:
+            live_p, live_s = conv_live_in_grouped[root_conv]
+            if live_p == raw_pane and live_s not in (None, "default"):
+                raw_sess = live_s
+        if not _in_checked_scope(raw_sess):
+            continue
+        eff_sess = _effective_sess(raw_sess)
+        if pane_session_key(raw_pane, eff_sess) not in live_keys:
+            _cached_canonical_pane(raw_pane, eff_sess)
+
+    for obj_pane, obj_sess in (
+        *((item.pane_id, item.herdr_session) for item in snap.items),
+        *((ans.pane_id, ans.herdr_session) for ans in snap.pending_answers),
+        *((notice.pane_id, notice.herdr_session) for notice in snap.pending_notices),
+    ):
+        if obj_pane is None or not _in_checked_scope(obj_sess):
+            continue
+        eff_s = _effective_sess(obj_sess)
+        if pane_session_key(obj_pane, eff_s) not in live_keys:
+            _cached_canonical_pane(obj_pane, eff_s)
+
     pruned_sessions = 0
     migrated_items = 0
     with _locked_state() as (path, state):
@@ -1709,7 +1862,7 @@ def reconcile_herdr_state(
         for pane_key, entry in state.pane_sessions.items():
             raw_pane, raw_sess = split_pane_session_key(pane_key, entry)
             rec_conv = clean_text(entry.get("conversationId"))
-            root_conv = agy_root_conversation_id(rec_conv) if rec_conv is not None else None
+            root_conv = _cached_root_conv(rec_conv)
 
             # Auto-upgrade legacy unnamespaced entries whose conversation is live in a named session.
             if raw_sess is None and root_conv is not None and root_conv in conv_live_in_grouped:
@@ -1740,7 +1893,7 @@ def reconcile_herdr_state(
                 changed = True
                 if root_conv is not None:
                     dead_convs.add(root_conv)
-                canonical = _canonical_herdr_pane_compat(raw_pane, eff_sess)
+                canonical = _cached_canonical_pane(raw_pane, eff_sess)
                 if canonical is not None and pane_session_key(canonical, eff_sess) in live_keys:
                     moved_pane_map[(raw_pane, raw_sess)] = (canonical, eff_sess)
                     moved_pane_map[(raw_pane, eff_sess)] = (canonical, eff_sess)
@@ -1768,7 +1921,7 @@ def reconcile_herdr_state(
 
         for dead_pane, dead_sess in dead_refs:
             eff_s = _effective_sess(dead_sess)
-            canonical = _canonical_herdr_pane_compat(dead_pane, eff_s)
+            canonical = _cached_canonical_pane(dead_pane, eff_s)
             if canonical is not None and pane_session_key(canonical, eff_s) in live_keys:
                 moved_pane_map[(dead_pane, dead_sess)] = (canonical, eff_s)
 
@@ -1793,8 +1946,7 @@ def reconcile_herdr_state(
                 p_id, p_sess = split_pane_session_key(pane_key, entry)
                 conv_to_live_pane[rec_conv] = (p_id, p_sess)
 
-        for norm_key, (raw_pane, sess, agent) in agent_by_key.items():
-            live_conv = _agent_session_value(agent)
+        for norm_key, (raw_pane, sess, agent, live_conv) in agent_by_key.items():
             if live_conv is None:
                 continue
             existing_owner = conv_to_live_pane.get(live_conv)
@@ -1872,7 +2024,7 @@ def reconcile_herdr_state(
         state.pending_notices = updated_notices
 
         desired_counts: dict[str, tuple[str, str | None, int]] = {}
-        for norm_key, (raw_pane, sess, _agent) in agent_by_key.items():
+        for norm_key, (raw_pane, sess, _agent, _aconv) in agent_by_key.items():
             cnt = count_for_pane(state.items, raw_pane, herdr_session=sess)
             desired_counts[norm_key] = (raw_pane, sess, cnt)
             if norm_key in state.pane_sessions and state.pane_sessions[norm_key].get("syncedCount") != str(cnt):
@@ -1884,7 +2036,7 @@ def reconcile_herdr_state(
 
     synced_panes = 0
     for norm_key, (raw_pane, sess, desired) in desired_counts.items():
-        _rp, _rs, agent = agent_by_key[norm_key]
+        _rp, _rs, agent, _aconv = agent_by_key[norm_key]
         kind = clean_text(agent.get("agent"))
         current_badge = _agent_woy_badge(agent)
         if desired == current_badge:
@@ -1948,17 +2100,10 @@ def _herdr_pane_screen(pane_id: str, *, herdr_session: str | None = None) -> str
     if herdr is None:
         return None
     resolved_session = clean_text(herdr_session) or current_herdr_session()
-    try:
-        proc = subprocess.run(
-            [herdr, *_herdr_session_args(resolved_session), "agent", "read", pane_id, "--source", "visible"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return proc.stdout if proc.returncode == 0 else None
+    proc = _run_herdr(
+        [herdr, *_herdr_session_args(resolved_session), "agent", "read", pane_id, "--source", "visible"]
+    )
+    return proc.stdout if proc is not None and proc.returncode == 0 else None
 
 
 def _agy_screen_idle(pane_id: str, *, herdr_session: str | None = None) -> bool:
@@ -2641,17 +2786,8 @@ def current_herdr_pane() -> tuple[str | None, str | None]:
         return clean_text(os.environ.get("HERDR_PANE_ID")), clean_text(
             os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
         )
-    try:
-        proc = subprocess.run(
-            [herdr, *_herdr_session_args(resolved_session), "pane", "current"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None, None
-    if proc.returncode != 0:
+    proc = _run_herdr([herdr, *_herdr_session_args(resolved_session), "pane", "current"])
+    if proc is None or proc.returncode != 0:
         return None, None
     try:
         parsed: object = json.loads(proc.stdout)

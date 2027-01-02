@@ -2856,6 +2856,116 @@ class WaitingOnYouTest(unittest.TestCase):
         self.assertEqual(store.agy_root_conversation_id(sub_id), "conv-parent")
         self.assertTrue(store.is_agy_subagent(sub_id))
 
+    def test_statusline_does_not_block_when_state_lock_is_held(self) -> None:
+        store.add_item(
+            title="Approve deploy",
+            pane_id="w1:p1",
+            conversation_id="conv-lock",
+            use_environment=False,
+        )
+        lock_path = self.state_file.with_suffix(self.state_file.suffix + ".lock")
+        payload = {"conversation_id": "conv-lock", "cwd": "/tmp/lock"}
+        with lock_path.open("a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                start = time.monotonic()
+                rendered = statusline.render_statusline(payload)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 0.5)
+                self.assertIn("1 waiting on you", rendered)
+
+                sub_start = time.monotonic()
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPTS_DIR / "statusline.py")],
+                    input=json.dumps(payload),
+                    capture_output=True,
+                    text=True,
+                    timeout=1.0,
+                    check=False,
+                )
+                sub_elapsed = time.monotonic() - sub_start
+                self.assertEqual(proc.returncode, 0)
+                self.assertLess(sub_elapsed, 0.5)
+                self.assertIn("1 waiting on you", proc.stdout)
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def test_reconcile_herdr_state_does_not_hold_state_lock_during_herdr_pane_get(self) -> None:
+        store.record_pane_session("w3P:p11", "conv-moved", "/tmp/work")
+        store.add_item(
+            title="Moved pane item",
+            pane_id="w3P:p11",
+            conversation_id="conv-moved",
+            use_environment=False,
+        )
+        store.record_pane_session("w99:p99", "conv-gone", "/tmp/gone")
+        store.add_item(
+            title="Destroyed pane item",
+            pane_id="w99:p99",
+            conversation_id="conv-gone",
+            use_environment=False,
+        )
+
+        lock_path = self.state_file.with_suffix(self.state_file.suffix + ".lock")
+        calls: list[tuple[str | None, str | None]] = []
+
+        def fake_canonical(pane_id: str | None, *, herdr_session: str | None = None) -> str | None:
+            calls.append((pane_id, herdr_session))
+            with lock_path.open("a+", encoding="utf-8") as probe_file:
+                fcntl.flock(probe_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe_file.fileno(), fcntl.LOCK_UN)
+            return "w5F:p4" if pane_id == "w3P:p11" else None
+
+        live_agents: list[dict[str, object]] = [
+            {"pane_id": "w5F:p4", "agent": "agy", "agent_session": {"value": "conv-other"}},
+        ]
+        with mock.patch.object(store, "canonical_herdr_pane", side_effect=fake_canonical):
+            stats = store.reconcile_herdr_state(live_agents=live_agents)
+
+        self.assertEqual(stats["pruned_sessions"], 2)
+        self.assertEqual(stats["migrated_items"], 1)
+        self.assertEqual(calls.count(("w3P:p11", None)), 1)
+        self.assertEqual(calls.count(("w99:p99", None)), 1)
+        self.assertEqual(len(calls), 2)
+        by_title = {item.title: item.pane_id for item in store.list_items(all_panes=True)}
+        self.assertEqual(by_title["Moved pane item"], "w5F:p4")
+        self.assertEqual(by_title["Destroyed pane item"], "w99:p99")
+
+    def test_statusline_short_circuits_cascading_herdr_timeouts(self) -> None:
+        calls: list[tuple[list[str], object]] = []
+
+        def fake_run(cmd: list[str], *_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append((list(cmd), kwargs.get("timeout")))
+            raise subprocess.TimeoutExpired(cmd=["herdr"], timeout=0.5)
+
+        os.environ.pop("WAITING_ON_YOU_SKIP_HERDR", None)
+        with (
+            mock.patch.object(store, "_herdr_bin", return_value="/usr/local/bin/herdr"),
+            mock.patch.object(subprocess, "run", side_effect=fake_run),
+        ):
+            os.environ["HERDR_PANE_ID"] = "w1:p9"
+            self.assertEqual(
+                statusline.render_statusline({"conversation_id": "conv-timeout", "cwd": "/tmp/x"}),
+                "",
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], 0.5)
+
+            calls.clear()
+            os.environ.pop("HERDR_PANE_ID", None)
+            self.assertEqual(
+                statusline.render_statusline({"conversation_id": "conv-timeout", "cwd": "/tmp/x"}),
+                "",
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], 0.5)
+
+            calls.clear()
+            self.assertEqual(store.canonical_herdr_pane("w1:p9"), "w1:p9")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], 2)
+            self.assertIs(type(calls[0][1]), int)
+
 
 if __name__ == "__main__":
     unittest.main()
