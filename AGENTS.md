@@ -8,6 +8,7 @@ This repo is public. Keep secrets, absolute home paths and private context out o
 - Put a Claude Code plugin (mod, hooks, commands, subagents) in `claude-code/plugins/<name>/`.
 - List each Claude Code plugin in `.claude-plugin/marketplace.json`, with `source` set to `./claude-code/plugins/<name>`.
 - Put an extension for one other harness in `<harness>/<name>/`, named after the harness (`codex`, `pi`, `opencode`).
+- Put a standalone workstation script in `scripts/<name>/`, with a README and `*.test.sh`.
 - Keep one copy of code that several harnesses run. Put it in the Claude Code plugin, and reference it from `<harness>/<name>/` by relative path. A marketplace install copies only the plugin folder, so the plugin cannot reach files outside it.
 - Add each new item to the index in `README.md`, with a one-line description.
 

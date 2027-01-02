@@ -9,6 +9,7 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 | `skills/<name>/` | Agent Skills (`SKILL.md`), for any harness that reads them | `npx skills add dsfaccini/davids-ai-toolset` |
 | `claude-code/plugins/<name>/` | Claude Code plugins: mods, hooks, commands, subagents. Code that several harnesses share lives here too | `/plugin install <name> --marketplace dsfaccini/davids-ai-toolset` |
 | `<harness>/<name>/` | Extensions and hooks for one other harness (`antigravity`, `codex`, `pi`, `opencode`, ...), which may run code from a Claude Code plugin | See the item's README |
+| `scripts/<name>/` | Standalone developer workstation scripts with tests and a README | Run directly from the folder |
 
 ## Index
 
@@ -17,6 +18,10 @@ Skills, Claude Code plugins and extensions for other AI coding assistants.
 - [disk-light-worktrees](skills/disk-light-worktrees): sets up git worktrees with artifact-fs, a lazy FUSE checkout with a shared blob cache, for a fraction of a normal worktree's disk.
 - [docs-review](skills/docs-review): audits a repository's user-facing docs, site pages, packaged skills, and guides via parallel light-model exploration, adversarial lead verification, and CI guard graduation.
 - [spotlight-vendor-exclude](skills/spotlight-vendor-exclude): keeps macOS Spotlight out of `node_modules`, build output and package caches, so installs stop flooding the indexer while source folders stay searchable.
+
+### Scripts
+
+- [mac-firewall-hardening](scripts/mac-firewall-hardening): audits and hardens the macOS Application Firewall on developer Macs (stealth mode, disable signed auto-allow, block dev runtimes inbound while keeping localhost and active VPN extensions working, close AirPlay Receiver).
 
 ### Claude Code plugins
 
