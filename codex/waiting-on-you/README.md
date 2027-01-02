@@ -1,6 +1,6 @@
 # Waiting on you for Codex
 
-Codex keeps working while you answer questions or mark actions done in the shared [waiting-on-you pane](../../antigravity/waiting-on-you#tui-keys). The plugin provides the `woy` MCP tools `add`, `list`, and `resolve`.
+Codex keeps working while you answer questions or mark actions done in the shared [waiting-on-you pane](../../antigravity/waiting-on-you#tui-keys). The plugin provides the `woy` MCP tools `add`, `list` (with optional `all: true` for cross-session visibility), and `resolve` (scoped to the calling thread), with cross-session duplicate detection on `add` (`allowDuplicate: true` overrides).
 
 ## Install
 

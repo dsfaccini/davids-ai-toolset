@@ -112,6 +112,48 @@ class BindingTest(unittest.TestCase):
         self.assertEqual(environ["HERDR_PANE_ID"], "w99:p2")
         self.assertEqual(environ["HERDR_SESSION"], "ops")
 
+    def test_mcp_list_all_duplicate_detection_and_scoped_resolve(self):
+        from unittest import mock
+
+        import mcp_server
+        import mcp_woy
+
+        store.record_pane_session("w88:p1", "muse-a", "/tmp")
+        store.record_pane_session("w88:p2", "muse-b", "/tmp")
+
+        env_a = mcp_woy.apply_binding_env({"MUSE_SESSION_ID": "muse-a"})
+        with mock.patch.dict(os.environ, env_a, clear=False):
+            added = mcp_server.handle_tool_call(
+                "add",
+                {"title": "Approve release PR #77", "detail": "https://github.com/dsfaccini/scro/pull/77"},
+            )
+            self.assertNotIn("isError", added)
+            item_id = added["content"][0]["text"].split("Added as ")[1].split(".")[0]
+
+        env_b = mcp_woy.apply_binding_env({"MUSE_SESSION_ID": "muse-b"})
+        with mock.patch.dict(os.environ, env_b, clear=False):
+            self.assertEqual(mcp_server.handle_tool_call("list", {})["content"][0]["text"], "Nothing waiting on you.")
+            all_text = mcp_server.handle_tool_call("list", {"all": True})["content"][0]["text"]
+            self.assertIn(item_id, all_text)
+            self.assertIn("pane: w88:p1", all_text)
+            self.assertIn("session: muse-a", all_text)
+
+            dup = mcp_server.handle_tool_call("add", {"title": "Merge PR #77"})
+            self.assertTrue(dup.get("isError"))
+            self.assertIn(item_id, dup["content"][0]["text"])
+
+            ok = mcp_server.handle_tool_call("add", {"title": "Merge PR #77", "allowDuplicate": True})
+            self.assertNotIn("isError", ok)
+            own_id = ok["content"][0]["text"].split("Added as ")[1].split(".")[0]
+
+            deny = mcp_server.handle_tool_call("resolve", {"id": item_id})
+            self.assertTrue(deny.get("isError"))
+            self.assertIn("belongs to another session", deny["content"][0]["text"])
+
+            self.assertNotIn("isError", mcp_server.handle_tool_call("resolve", {"id": own_id}))
+
+        store.resolve_item(item_id)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,7 @@ import agy_tasks  # noqa: E402
 import store  # noqa: E402
 
 PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO: dict[str, str] = {"name": "waiting-on-you", "version": "0.2.0"}
+SERVER_INFO: dict[str, str] = {"name": "waiting-on-you", "version": "0.3.0"}
 
 
 def tools_for(codex: bool) -> list[dict[str, object]]:
@@ -56,6 +56,7 @@ def tools_for(codex: bool) -> list[dict[str, object]]:
                 "With markdown, detail renders as Markdown in the pane; without it, detail shows as written. "
                 "The user can add a note to any answer. Never ask for a secret because replies enter the transcript. "
                 "Call resolve if the item is done or stops mattering. "
+                "Checks open items across all sessions for likely duplicates and rejects matches unless allowDuplicate is true. "
                 "With route, a pressed option with no note goes straight to the agent the route names. "
                 "A notice on your next turn reports dismissals and relayed answers. " + ask_guidance
             ),
@@ -94,6 +95,13 @@ def tools_for(codex: bool) -> list[dict[str, object]]:
                             "Leave it out and detail shows exactly as written."
                         ),
                     },
+                    "allowDuplicate": {
+                        "type": "boolean",
+                        "description": (
+                            "Set true to add the item even when an open item in this or another session "
+                            "looks like a duplicate."
+                        ),
+                    },
                     **watch_properties,
                     "route": {
                         "type": "object",
@@ -117,7 +125,7 @@ def tools_for(codex: bool) -> list[dict[str, object]]:
             "name": "resolve",
             "description": (
                 f'Take an item off the "{store.TITLE}" list: you saw it done, or it no longer matters. '
-                "Not needed after the user answers it."
+                "Not needed after the user answers it. Only removes items owned by this session."
             ),
             "inputSchema": {
                 "type": "object",
@@ -129,10 +137,22 @@ def tools_for(codex: bool) -> list[dict[str, object]]:
         },
         {
             "name": "list",
-            "description": f'List currently open items on the "{store.TITLE}" list for this session.',
+            "description": (
+                f'List currently open items on the "{store.TITLE}" list. '
+                "By default returns only this session's open items; pass all: true to inspect open items across "
+                "all sessions in the shared store, tagged with owning session, agent, and pane."
+            ),
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "all": {
+                        "type": "boolean",
+                        "description": (
+                            "When true, list open items across all sessions in the shared store with owner metadata. "
+                            "Defaults to false (this session only)."
+                        ),
+                    },
+                },
             },
         },
     ]
@@ -224,24 +244,40 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
             sess_arg = None
             cwd_arg = None
             use_env = True
-        item = store.add_item(
-            title=title,
-            detail=store.clean_text(arguments.get("detail")),
-            unblocks=store.clean_text(arguments.get("unblocks")),
-            options=options,
-            multi_select=multi_select,
-            text_answer=text_answer,
-            markdown=arguments.get("markdown") is True,
-            conversation_id=conv_arg,
-            pane_id=pane_arg,
-            herdr_session=sess_arg,
-            cwd=cwd_arg,
-            use_environment=use_env,
-            watch=watch,
-            dismiss_on=dismiss_on,
-            watch_owner=poller.owner_id if poller is not None else None,
-            route=route,
-        )
+        allow_duplicate = arguments.get("allowDuplicate") is True
+        try:
+            item = store.add_item(
+                title=title,
+                detail=store.clean_text(arguments.get("detail")),
+                unblocks=store.clean_text(arguments.get("unblocks")),
+                options=options,
+                multi_select=multi_select,
+                text_answer=text_answer,
+                markdown=arguments.get("markdown") is True,
+                conversation_id=conv_arg,
+                pane_id=pane_arg,
+                herdr_session=sess_arg,
+                cwd=cwd_arg,
+                use_environment=use_env,
+                watch=watch,
+                dismiss_on=dismiss_on,
+                watch_owner=poller.owner_id if poller is not None else None,
+                route=route,
+                check_duplicates=not allow_duplicate,
+            )
+        except store.DuplicateItemError as dup:
+            caller_conv = conv_arg if not use_env else store.clean_text(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+            caller_pane = pane_arg if not use_env else store.clean_text(os.environ.get("HERDR_PANE_ID"))
+            caller_sess = sess_arg if not use_env else store.current_herdr_session()
+            return _text_result(
+                store.format_duplicate_warning(
+                    dup.matches,
+                    current_conversation_id=caller_conv,
+                    current_pane_id=caller_pane,
+                    current_herdr_session=caller_sess,
+                ),
+                is_error=True,
+            )
         if poller is None:
             return _text_result(f"Added as {item.id}. Keep working while the user answers.")
         poller.start()
@@ -254,9 +290,40 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
         item_id = store.clean_text(arguments.get("id"))
         if item_id is None:
             return _text_result("id is required", is_error=True)
-        conv_scope = thread if codex else (bound.conversation_id if bound is not None else None)
-        removed = store.resolve_item(item_id, conversation_id=conv_scope)
+        if codex:
+            conv_scope = thread
+            pane_scope = None
+            sess_scope = None
+        elif bound is not None:
+            conv_scope = bound.conversation_id
+            pane_scope = bound.pane_id
+            sess_scope = bound.herdr_session
+        else:
+            conv_scope = store.clean_text(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+            pane_scope = store.clean_text(os.environ.get("HERDR_PANE_ID"))
+            sess_scope = store.current_herdr_session()
+        removed = store.resolve_item(
+            item_id,
+            conversation_id=conv_scope,
+            pane_id=pane_scope,
+            herdr_session=sess_scope,
+        )
         if removed is None:
+            existing = store.find_open_entry(item_id)
+            if existing is not None:
+                owner = store.format_owner_tag(
+                    existing.item,
+                    harness=existing.harness,
+                    current_conversation_id=conv_scope,
+                    current_pane_id=pane_scope,
+                    current_herdr_session=sess_scope,
+                    agent_labels=store.live_agent_labels(),
+                )
+                return _text_result(
+                    f"Item {item_id} belongs to another session ({owner}); "
+                    "resolve only removes items owned by this session.",
+                    is_error=True,
+                )
             return _text_result(f"no item {item_id} on the pane", is_error=True)
         return _text_result(f"Removed {removed.id}.")
 
@@ -273,6 +340,16 @@ def handle_tool_call(name: str, arguments: dict[str, object], *, codex: bool = F
             pane_id = store.clean_text(os.environ.get("HERDR_PANE_ID"))
             sess_id = store.current_herdr_session()
             conv_id = store.clean_text(os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+        if arguments.get("all") is True:
+            entries = store.list_all_open_entries()
+            return _text_result(
+                store.format_all_items_list(
+                    entries,
+                    current_conversation_id=conv_id,
+                    current_pane_id=pane_id,
+                    current_herdr_session=sess_id,
+                )
+            )
         items = store.list_items(
             pane_id=pane_id,
             conversation_id=conv_id,

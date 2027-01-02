@@ -52,6 +52,7 @@ const engine = (
     relays = () => exited(0),
     saves = () => exited(0),
     herdrSyncs = () => exited(0),
+    externalPeers = () => [],
   }: {
     stored?: Map<string, unknown>
     sessionId?: string
@@ -63,11 +64,14 @@ const engine = (
     saves?: (advance: (ms: number) => void) => RelayOutcome
     // Stands in for the sh call that syncs the waiting_on_you token to herdr.
     herdrSyncs?: (count: number) => RelayOutcome
+    // Stands in for read-only peer entries read from the shared Python state folder.
+    externalPeers?: () => readonly Record<string, unknown>[]
   } = {},
 ) => {
   const submitted: string[] = []
   const commands: (readonly string[])[] = []
   const herdrCounts: number[] = []
+  const peerWrites: Array<{ sessionId: string; items: unknown }> = []
   const contexts: (readonly string[])[] = []
   const opened: string[] = []
   const closed: string[] = []
@@ -116,6 +120,27 @@ const engine = (
       herdrCounts.push(count)
       return herdrSyncs(count)
     }
+    if (e.argv[0] === 'python3' && e.argv[3] === 'waiting-on-you-shared-peers') {
+      if (e.argv[4] === 'read') {
+        return {
+          value: {
+            exitCode: 0,
+            stdout: JSON.stringify(externalPeers()),
+            stderr: '',
+            isStdoutTruncated: false,
+            isStderrTruncated: false,
+          },
+        }
+      }
+      if (e.argv[4] === 'write') {
+        const hexStr = e.argv[6] ?? ''
+        const decoded = new TextDecoder().decode(
+          new Uint8Array((hexStr.match(/../g) ?? []).map(pair => parseInt(pair, 16))),
+        )
+        peerWrites.push({ sessionId: e.argv[5] ?? '', items: JSON.parse(decoded) })
+        return exited(0)
+      }
+    }
     commands.push(e.argv)
 
     const run = e.argv[0] === 'python3' ? saves : relays
@@ -124,7 +149,7 @@ const engine = (
     })
   })
 
-  return { submitted, contexts, opened, closed, openArgs, stored, commands, herdrCounts }
+  return { submitted, contexts, opened, closed, openArgs, stored, commands, herdrCounts, peerWrites }
 }
 
 // The stubbed clock's first reading, and that time as the pane writes it: local, to the minute.
@@ -498,9 +523,11 @@ test('a subagent is not offered the tools', async ($, on) => {
 
   const main = await $.tool.offer({ tool: 'mcp__waiting-on-you__add', provider, for: 'list' })
   const sub = await $.tool.offer({ tool: 'mcp__waiting-on-you__add', provider, for: 'list', agentId: 'a1' })
+  const subList = await $.tool.offer({ tool: 'mcp__waiting-on-you__list', provider, for: 'list', agentId: 'a1' })
 
   expect(main.isOffered).toBe(true)
   expect(sub.isOffered).toBe(false)
+  expect(subList.isOffered).toBe(false)
 })
 
 test('a resumed session migrates legacy stored items into transcript state and drops expired keys', async ($, on) => {
@@ -511,12 +538,15 @@ test('a resumed session migrates legacy stored items into transcript state and d
   const { submitted, opened } = engine(on, { stored })
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
-  expect(stored.size).toBe(0)
+  expect(stored.has('items:session-1')).toBe(false)
+  expect(stored.has('items:gone')).toBe(false)
+  expect(stored.has('open:session-1')).toBe(true)
   expect(opened).toEqual(['waiting-on-you'])
   const pane = await mountPane($)
   expect((await pane.find({ type: 'Text', text: /SD card/ }))?.text).toBe('Plug in the SD card')
   await pane.press({ key: 'old001' })
 
+  expect(stored.has('open:session-1')).toBe(false)
   expect(submitted).toEqual(['The user marked done on the "Waiting on you" pane: Plug in the SD card [old001]'])
   await pane.unmount()
 })
@@ -1088,4 +1118,160 @@ test('a transcript replay drops answered multiSelect items and preserves multiSe
   expect((await pane.find({ type: 'Button', key: 'mso001-0' }))?.props.label).toBe('[ ] x')
   expect(await pane.find({ type: 'Button', key: 'submit-mso001' })).toBeDefined()
   await pane.unmount()
+})
+
+test('list defaults to this session and list(all: true) exposes peer Claude Code and shared-store sessions', async ($, on) => {
+  const stored = new Map<string, unknown>([
+    [
+      'open:peer-claude-2',
+      {
+        savedAt: CLOCK_START - 1000,
+        sessionId: 'peer-claude-2',
+        items: [{ id: 'peer01', title: 'Approve DNS change', detail: 'https://example.com/dns/1' }],
+      },
+    ],
+    [
+      'open:expired-claude',
+      {
+        savedAt: 0,
+        sessionId: 'expired-claude',
+        items: [{ id: 'exp001', title: 'Expired peer item' }],
+      },
+    ],
+  ])
+  engine(on, {
+    stored,
+    sessionId: 'coord-1',
+    externalPeers: () => [
+      {
+        id: 'agy001',
+        title: 'Merge scro PR #42',
+        detail: 'https://github.com/dsfaccini/scro/pull/42',
+        sessionId: 'conv-agy-1',
+        paneId: 'w5B:p2',
+        agentName: 'backend-mgr',
+        agentKind: 'agy',
+      },
+    ],
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__waiting-on-you__add', tool_use_id: 'toolu_own001', title: 'Confirm rollout window' })
+
+  const ownDefault = await $.tool.call({ tool: 'mcp__waiting-on-you__list' })
+  const ownFalse = await $.tool.call({ tool: 'mcp__waiting-on-you__list', all: false })
+  expect(ownDefault.result).toBe('- [own001] Confirm rollout window')
+  expect(ownFalse.result).toBe(ownDefault.result)
+
+  const allRes = await $.tool.call({ tool: 'mcp__waiting-on-you__list', all: true })
+  expect(allRes.result).toContain('- [own001] Confirm rollout window (owner: this session, agent: claude, session: coord-1)')
+  expect(allRes.result).toContain('- [peer01] Approve DNS change (owner: agent: claude, session: peer-claude-2)')
+  expect(allRes.result).toContain('- [agy001] Merge scro PR #42 (owner: agent: backend-mgr (agy), pane: w5B:p2, session: conv-agy-1)')
+  expect(allRes.result).not.toContain('exp001')
+
+  // Resolve refuses peer items and explains ownership.
+  const denyPeer = await $.tool.call({ tool: 'mcp__waiting-on-you__resolve', id: 'peer01' })
+  expect(denyPeer.isError).toBe(true)
+  expect(denyPeer.text).toContain('belongs to another session')
+  expect(denyPeer.text).toContain('peer-claude-2')
+
+  const denyExt = await $.tool.call({ tool: 'mcp__waiting-on-you__resolve', id: 'agy001' })
+  expect(denyExt.isError).toBe(true)
+  expect(denyExt.text).toContain('belongs to another session')
+  expect(denyExt.text).toContain('backend-mgr')
+})
+
+test('add rejects duplicates across sessions, allows distinct targets, and allows allowDuplicate override', async ($, on) => {
+  const stored = new Map<string, unknown>([
+    [
+      'open:peer-claude-2',
+      {
+        savedAt: CLOCK_START - 1000,
+        sessionId: 'peer-claude-2',
+        items: [
+          {
+            id: 'peer10',
+            title: 'Approve prod deploy',
+            detail: 'Run `scro approval approve apr_9f82ab12` and `ashburn-upgrade`',
+          },
+          {
+            id: 'peer11',
+            title: 'Plug in the SD card',
+          },
+        ],
+      },
+    ],
+  ])
+  engine(on, {
+    stored,
+    sessionId: 'coord-1',
+    externalPeers: () => [
+      {
+        id: 'agy042',
+        title: 'Merge scro PR #42',
+        detail: 'https://github.com/dsfaccini/scro/pull/42',
+        sessionId: 'conv-agy-1',
+        paneId: 'w5B:p2',
+      },
+    ],
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const dupUrl = await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_dup001',
+    title: 'Review pull request',
+    detail: 'https://github.com/dsfaccini/scro/pull/42/checks',
+  })
+  expect(dupUrl.isError).toBe(true)
+  expect(dupUrl.text).toContain('agy042')
+  expect(dupUrl.text).toContain('matching URL')
+  expect(dupUrl.text).toContain('allowDuplicate: true')
+
+  const dupId = await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_dup002',
+    title: 'Pending approval',
+    detail: 'Approval apr_9f82ab12',
+  })
+  expect(dupId.isError).toBe(true)
+  expect(dupId.text).toContain('peer10')
+  expect(dupId.text).toContain('matching ID apr_9f82ab12')
+
+  const dupCmd = await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_dup003',
+    title: 'Please run ashburn-upgrade',
+  })
+  expect(dupCmd.isError).toBe(true)
+  expect(dupCmd.text).toContain('peer10')
+  expect(dupCmd.text).toContain('matching command `ashburn-upgrade`')
+
+  const dupTitle = await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_dup004',
+    title: 'Plug in SD card',
+  })
+  expect(dupTitle.isError).toBe(true)
+  expect(dupTitle.text).toContain('peer11')
+  expect(dupTitle.text).toContain('similar title')
+
+  // Distinct PR number in same repo is not blocked.
+  const okDistinct = await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_ok0043',
+    title: 'Merge scro PR #43',
+    detail: 'https://github.com/dsfaccini/scro/pull/43',
+  })
+  expect(okDistinct.isError).toBeFalsy()
+  expect(okDistinct.result).toContain('Added as ok0043')
+
+  // Explicit allowDuplicate: true succeeds even on a duplicate match.
+  const okOverride = await $.tool.call({
+    tool: 'mcp__waiting-on-you__add',
+    tool_use_id: 'toolu_ovr001',
+    title: 'Plug in SD card',
+    allowDuplicate: true,
+  })
+  expect(okOverride.isError).toBeFalsy()
+  expect(okOverride.result).toContain('Added as ovr001')
 })

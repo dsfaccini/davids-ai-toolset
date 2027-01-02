@@ -45,6 +45,13 @@ _RULE = (
     "Use `ask_user` only when you cannot continue without the answer.\n"
     "Never ask for a secret through `waiting_on_you_add`: answers land in the conversation transcript.\n"
     "Call `waiting_on_you_resolve` if you see the item done first, or it stops mattering.\n"
+    "Before calling `waiting_on_you_add` for an ask that a peer agent may already have raised, "
+    "call `waiting_on_you_list(all=True)` to inspect open items across sessions, "
+    "so the user does not receive duplicate items.\n"
+    "When `waiting_on_you_add` rejects a likely duplicate of an open item, skip adding if the existing item "
+    "covers the ask, or pass `allow_duplicate=True` if the ask is distinct.\n"
+    "When coordinating peer agents on a single-select choice, keep one coordinator-owned item with `route` "
+    "(or leave the peer's existing open item in place) instead of opening a duplicate item.\n"
     "When detail carries Markdown formatting (headings, lists, code), pass `markdown=True` so the pane renders it.\n"
     "When a command can wait for the item to be done, such as `gh pr checks 42 --watch`, "
     "run it with `shell` in background mode and pass the `Status:` path it prints to `waiting_on_you_add` "
@@ -120,10 +127,27 @@ class _WatchPoller(Protocol):
     def close(self, timeout: float = 5.0) -> None: ...
 
 
+class _OpenItemEntry(Protocol):
+    @property
+    def item(self) -> _WaitingItem: ...
+    @property
+    def harness(self) -> str | None: ...
+
+
+class _DuplicateMatch(Protocol):
+    @property
+    def item(self) -> _WaitingItem: ...
+    @property
+    def reasons(self) -> tuple[str, ...]: ...
+    @property
+    def harness(self) -> str | None: ...
+
+
 class _StoreModule(Protocol):
     TITLE: str
     ROUTE_ERROR: str
     ROUTE_MULTI_SELECT_ERROR: str
+    DuplicateItemError: type[Exception]
     WatchEnd: Callable[..., _WatchEnd]
     WatchPoller: Callable[[Callable[[_WaitingItem], _WatchEnd | None]], _WatchPoller]
 
@@ -137,6 +161,7 @@ class _StoreModule(Protocol):
         *,
         multi_select: bool = False,
     ) -> _Route | None: ...
+    def current_herdr_session(self) -> str | None: ...
     def watch_status_line(self, item: _WaitingItem) -> str | None: ...
     def created_line(self, item: _WaitingItem) -> str | None: ...
     def state_file_path(self) -> Path: ...
@@ -162,8 +187,17 @@ class _StoreModule(Protocol):
         dismiss_on: tuple[int, ...] | None = None,
         watch_owner: str | None = None,
         route: _Route | None = None,
+        *,
+        check_duplicates: bool = False,
     ) -> _WaitingItem: ...
-    def resolve_item(self, item_id: str) -> _WaitingItem | None: ...
+    def resolve_item(
+        self,
+        item_id: str,
+        *,
+        conversation_id: str | None = None,
+        pane_id: str | None = None,
+        herdr_session: str | None = None,
+    ) -> _WaitingItem | None: ...
     def resolve_conversation_items(self, conversation_id: str) -> int: ...
     def list_items(
         self,
@@ -172,6 +206,40 @@ class _StoreModule(Protocol):
         conversation_id: str | None = None,
         all_panes: bool = False,
     ) -> list[_WaitingItem]: ...
+    def list_all_open_entries(self) -> list[_OpenItemEntry]: ...
+    def find_open_entry(self, item_id: str) -> _OpenItemEntry | None: ...
+    def live_agent_labels(
+        self,
+    ) -> tuple[dict[str, tuple[str | None, str | None]], dict[str, tuple[str | None, str | None]]]: ...
+    def format_owner_tag(
+        self,
+        item: _WaitingItem,
+        *,
+        harness: str | None = None,
+        current_conversation_id: str | None = None,
+        current_pane_id: str | None = None,
+        current_herdr_session: str | None = None,
+        agent_labels: tuple[dict[str, tuple[str | None, str | None]], dict[str, tuple[str | None, str | None]]]
+        | None = None,
+    ) -> str: ...
+    def format_all_items_list(
+        self,
+        entries: Sequence[_OpenItemEntry],
+        *,
+        current_conversation_id: str | None = None,
+        current_pane_id: str | None = None,
+        current_herdr_session: str | None = None,
+    ) -> str: ...
+    def format_duplicate_warning(
+        self,
+        matches: Sequence[_DuplicateMatch],
+        *,
+        current_conversation_id: str | None = None,
+        current_pane_id: str | None = None,
+        current_herdr_session: str | None = None,
+        list_hint: str = ...,
+        override_hint: str = ...,
+    ) -> str: ...
     def answer_item(
         self,
         item_id: str,
@@ -380,12 +448,15 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
             watch: str | None = None,
             dismiss_on: list[int] | None = None,
             route: _RouteArgs | None = None,
+            allow_duplicate: bool = False,
         ) -> str:
             """Put an action or question for the user on the "Waiting on you" list, then keep working.
 
             Use for anything you need from the user that does not block your next step: run a command,
             approve or merge something, plug in a device, pick between options, or give a value.
             Never ask for a secret: the answer lands in the transcript.
+            Checks open items across all sessions for likely duplicates and rejects matches unless
+            `allow_duplicate=True`.
             With watch, the item clears itself when that background command ends. With route, a pressed option
             with no note goes straight to the agent the route names. With `markdown=True`, detail renders
             as Markdown in the pane. A message on your next turn tells you how a
@@ -408,6 +479,8 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
                 route: Where a pressed option goes without you: the herdr agent that asked (`agent`), its own
                     text for the ask (`ref`), and optionally, per option, the instruction it gets with that answer
                     (`followups`). Needs options. Leave it out when the answer needs your judgment.
+                allow_duplicate: Set True to add the item even when an open item in this or another session
+                    looks like a duplicate.
             """
             cleaned_options = _STORE.clean_texts(options) if options is not None else None
             resolved_multi_select = cleaned_options is not None and multi_select
@@ -432,22 +505,34 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
             if route is not None and cleaned_route is None:
                 return f"Not added: {_STORE.ROUTE_ERROR}."
             poller = self._ensure_watch_poller() if status_path is not None else None
-            item = _STORE.add_item(
-                title=title,
-                detail=detail,
-                unblocks=unblocks,
-                options=cleaned_options,
-                multi_select=resolved_multi_select,
-                text_answer=(cleaned_options is None and text_answer),
-                markdown=markdown,
-                pane_id=self._pane_id(),
-                conversation_id=self._conversation_id(),
-                cwd=str(self.host.workspace),
-                watch=str(status_path) if status_path is not None else None,
-                dismiss_on=codes,
-                watch_owner=poller.owner_id if poller is not None else None,
-                route=cleaned_route,
-            )
+            try:
+                item = _STORE.add_item(
+                    title=title,
+                    detail=detail,
+                    unblocks=unblocks,
+                    options=cleaned_options,
+                    multi_select=resolved_multi_select,
+                    text_answer=(cleaned_options is None and text_answer),
+                    markdown=markdown,
+                    pane_id=self._pane_id(),
+                    conversation_id=self._conversation_id(),
+                    cwd=str(self.host.workspace),
+                    watch=str(status_path) if status_path is not None else None,
+                    dismiss_on=codes,
+                    watch_owner=poller.owner_id if poller is not None else None,
+                    route=cleaned_route,
+                    check_duplicates=not allow_duplicate,
+                )
+            except _STORE.DuplicateItemError as dup:
+                matches = getattr(dup, "matches", ())
+                return _STORE.format_duplicate_warning(
+                    matches,
+                    current_conversation_id=self._conversation_id(),
+                    current_pane_id=self._pane_id(),
+                    current_herdr_session=_STORE.current_herdr_session(),
+                    list_hint="waiting_on_you_list(all=True)",
+                    override_hint="waiting_on_you_add(..., allow_duplicate=True)",
+                )
             self._refresh_cache()
             if poller is not None:
                 poller.start()
@@ -460,19 +545,56 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
         def waiting_on_you_resolve(id: str) -> str:
             """Take an item off the "Waiting on you" list because it is already done or no longer matters.
 
-            Not needed after the user answers it.
+            Not needed after the user answers it. Only removes items owned by this session.
 
             Args:
                 id: The id returned by waiting_on_you_add.
             """
-            removed = _STORE.resolve_item(id)
+            conv_id = self._conversation_id()
+            pane_id = self._pane_id()
+            herdr_sess = _STORE.current_herdr_session()
+            removed = _STORE.resolve_item(
+                id,
+                conversation_id=conv_id,
+                pane_id=pane_id,
+                herdr_session=herdr_sess,
+            )
             self._refresh_cache()
             if removed is None:
+                existing = _STORE.find_open_entry(id)
+                if existing is not None:
+                    owner = _STORE.format_owner_tag(
+                        existing.item,
+                        harness=existing.harness,
+                        current_conversation_id=conv_id,
+                        current_pane_id=pane_id,
+                        current_herdr_session=herdr_sess,
+                        agent_labels=_STORE.live_agent_labels(),
+                    )
+                    return (
+                        f"Item {id} belongs to another session ({owner}); "
+                        "waiting_on_you_resolve only removes items owned by this session."
+                    )
                 return f"no item {id} on the pane"
             return f"Removed {removed.id}."
 
-        def waiting_on_you_list() -> str:
-            """List currently open items on the "Waiting on you" list for this session."""
+        def waiting_on_you_list(all: bool = False) -> str:
+            """List currently open items on the "Waiting on you" list.
+
+            By default returns only this session's open items; pass `all=True` to list open items across
+            all sessions in the shared store, tagged with owning session, agent, and pane.
+
+            Args:
+                all: When True, list open items across all sessions in the shared store with owner metadata.
+                    Defaults to False (this session only).
+            """
+            if all:
+                return _STORE.format_all_items_list(
+                    _STORE.list_all_open_entries(),
+                    current_conversation_id=self._conversation_id(),
+                    current_pane_id=self._pane_id(),
+                    current_herdr_session=_STORE.current_herdr_session(),
+                )
             items = self._refresh_cache()
             if not items:
                 return "Nothing waiting on you."
@@ -574,6 +696,13 @@ class WaitingOnYouPlugin(Plugin[NoSettings, None]):
 
     def _woy_command(self, args: list[str]) -> str | Awaitable[str]:
         if not args or args[0] == "list":
+            if len(args) >= 2 and "--all" in args[1:]:
+                return _STORE.format_all_items_list(
+                    _STORE.list_all_open_entries(),
+                    current_conversation_id=self._conversation_id(),
+                    current_pane_id=self._pane_id(),
+                    current_herdr_session=_STORE.current_herdr_session(),
+                )
             items = self._refresh_cache()
             if not items:
                 return "Nothing waiting on you."

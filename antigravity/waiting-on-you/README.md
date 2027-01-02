@@ -4,7 +4,7 @@ Native Antigravity CLI (`agy`) version of [`waiting-on-you`](../../claude-code/p
 
 Because `agy` CLI has no native TUI side-pane mod API, this plugin combines:
 
-- **MCP tools (`add`, `resolve`, `list`)** bundled in `mcp_config.json` with a persistent state store (30-day TTL).
+- **MCP tools (`add`, `resolve`, `list`)** bundled in `mcp_config.json` with a persistent state store (30-day TTL). `list` defaults to this session and accepts `all: true` to inspect open items across all sessions tagged with owning session, agent, and pane; `add` scans open items across all sessions and rejects likely duplicates unless `allowDuplicate: true` is passed; `resolve` only removes items owned by the calling session.
 - **Always-on rule** (`rules/AGENTS.md`) instructing the agent to use `waiting-on-you` for non-blocking asks and reserve `ask_question` for blockers.
 - **Lifecycle hooks** (`hooks.json`) delivering queued answers on `Stop` / `PreInvocation` when the agent is mid-turn, and notices (how a watch ended, a dismissal) as system messages on `PreInvocation` only, so a notice never starts a turn.
 - **Watched tasks**: `add` takes the id of a background `run_command` task as `watch`, and the item clears itself when that task ends (see [Watches](#watches)).

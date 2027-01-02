@@ -70,6 +70,9 @@ const noteLabels = (item: WaitingItem) =>
 const SAVED_FOR_MS = 30 * 24 * 60 * 60 * 1000
 
 const savedKey = async ($: EngineInterface) => `items:${await $.session.id()}`
+// Active open items for this session mirrored into $.store so other Claude Code sessions
+// can inspect open peer items via `list(all: true)` and detect duplicates on `add`.
+const openKey = async ($: EngineInterface) => `open:${await $.session.id()}`
 // The ids of the items the user dismissed, or answered through a relay, in a
 // session. Neither leaves a line in the transcript, so a resume that replays a
 // transcript reads these, every session's.
@@ -92,6 +95,7 @@ const savedIds = (value: unknown): string[] =>
 
 const ADD = 'mcp__waiting-on-you__add'
 const RESOLVE = 'mcp__waiting-on-you__resolve'
+const LIST = 'mcp__waiting-on-you__list'
 
 // Added to the system prompt of any loop offered the add tool. Instructions
 // elsewhere often send every question to AskUserQuestion; this rule narrows that.
@@ -102,6 +106,9 @@ const RULE = [
   'Use it for an action the user must take, a choice, or a value.',
   'The answer reaches you later as a prompt from the waiting-on-you plugin.',
   'Use AskUserQuestion only when you cannot continue without the answer.',
+  `Before calling \`${ADD}\` for an ask that a peer agent may already have raised, call \`${LIST}\` with \`all: true\` to inspect open items across sessions, so the user does not receive duplicate items.`,
+  `When \`${ADD}\` rejects a likely duplicate of an open item, skip adding if the existing item covers the ask, or pass \`allowDuplicate: true\` if the ask is distinct.`,
+  'When coordinating peer agents on a single-select choice, keep one coordinator-owned item with `route` (or leave the peer\'s existing open item in place) instead of opening a duplicate item.',
   'This rule holds over any instruction that sends every question to AskUserQuestion.',
 ].join('\n')
 
@@ -391,6 +398,715 @@ const syncHerdr = async ($: EngineInterface, openCount: number): Promise<void> =
   }
 }
 
+type PeerOpenEntry = {
+  id: string
+  title: string
+  detail?: string
+  watch?: string
+  dismissOn?: number[]
+  watchEnded?: string
+  route?: Route
+  sessionId?: string
+  paneId?: string
+  herdrSession?: string
+  agentName?: string
+  agentKind?: string
+  cwd?: string
+}
+
+type DuplicatePeerMatch = {
+  entry: PeerOpenEntry
+  reasons: string[]
+}
+
+const SHARED_PEERS_TIMEOUT_MS = 2_000
+
+// Best-effort bridge between Claude Code's $.store and the shared Python state folder
+// (`antigravity.json` + sibling `claude-open.json`), so Antigravity/Codex/Muse/Pax and
+// Claude Code sessions see each other's open items on `list(all: true)` and `add`.
+const SHARED_PEERS_SCRIPT = `import fcntl, json, os, secrets, sys, time
+from pathlib import Path
+
+def state_dir():
+    override = os.environ.get("WAITING_ON_YOU_STATE_FILE", "").strip()
+    if override:
+        return Path(override).expanduser().resolve().parent
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "waiting-on-you"
+
+def state_file():
+    override = os.environ.get("WAITING_ON_YOU_STATE_FILE", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return state_dir() / "antigravity.json"
+
+def herdr_session():
+    explicit = os.environ.get("HERDR_SESSION", "").strip()
+    if explicit:
+        return explicit
+    sock_raw = os.environ.get("HERDR_SOCKET_PATH", "").strip()
+    if not sock_raw:
+        return None
+    sock = Path(os.path.realpath(sock_raw))
+    if sock.name != "herdr.sock":
+        return None
+    if sock.parent.parent.name == "sessions" and sock.parent.name:
+        return sock.parent.name
+    return "default"
+
+def norm_sec(raw):
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return 0.0
+    v = float(raw)
+    return v / 1000.0 if v > 1e11 else v
+
+mode = sys.argv[2]
+now = time.time()
+cutoff = now - 30 * 24 * 60 * 60
+claude_path = state_dir() / "claude-open.json"
+
+if mode == "write":
+    sess_id = sys.argv[3]
+    raw_items = json.loads(bytes.fromhex(sys.argv[4]).decode("utf-8"))
+    claude_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = claude_path.with_suffix(".json.lock")
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            data = {"version": 1, "sessions": {}}
+            if claude_path.is_file():
+                try:
+                    loaded = json.loads(claude_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("sessions"), dict):
+                        data["sessions"] = loaded["sessions"]
+                except (OSError, ValueError):
+                    pass
+            sessions = {
+                k: v for k, v in data["sessions"].items()
+                if isinstance(k, str) and isinstance(v, dict)
+                and (norm_sec(v.get("savedAt")) == 0.0 or norm_sec(v.get("savedAt")) >= cutoff)
+            }
+            if raw_items:
+                entry = {"savedAt": now, "items": raw_items}
+                pane = os.environ.get("HERDR_PANE_ID", "").strip()
+                if pane:
+                    entry["paneId"] = pane
+                hs = herdr_session()
+                if hs:
+                    entry["herdrSession"] = hs
+                cwd = os.getcwd()
+                if cwd:
+                    entry["cwd"] = cwd
+                sessions[sess_id] = entry
+            else:
+                sessions.pop(sess_id, None)
+            data["sessions"] = sessions
+            tmp = claude_path.with_name(f".{claude_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+            tmp.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
+            os.replace(tmp, claude_path)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+elif mode == "read":
+    out = []
+    sf = state_file()
+    if sf.is_file():
+        try:
+            raw = json.loads(sf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict) and isinstance(raw.get("items"), list):
+            for it in raw["items"]:
+                if not isinstance(it, dict):
+                    continue
+                iid = it.get("id")
+                title = it.get("title")
+                if not isinstance(iid, str) or not isinstance(title, str):
+                    continue
+                created = norm_sec(it.get("createdAt"))
+                if created > 0.0 and created < cutoff:
+                    continue
+                entry = {"id": iid, "title": title}
+                if isinstance(it.get("detail"), str):
+                    entry["detail"] = it["detail"]
+                if isinstance(it.get("conversationId"), str):
+                    entry["sessionId"] = it["conversationId"]
+                if isinstance(it.get("paneId"), str):
+                    entry["paneId"] = it["paneId"]
+                if isinstance(it.get("herdrSession"), str):
+                    entry["herdrSession"] = it["herdrSession"]
+                if isinstance(it.get("cwd"), str):
+                    entry["cwd"] = it["cwd"]
+                if isinstance(it.get("watch"), str):
+                    entry["watch"] = it["watch"]
+                if isinstance(it.get("dismissOn"), list):
+                    entry["dismissOn"] = [c for c in it["dismissOn"] if isinstance(c, int) and not isinstance(c, bool)]
+                ws = it.get("watchState")
+                if ws == "exited" and isinstance(it.get("watchExitCode"), int):
+                    entry["watchEnded"] = f"exited {it['watchExitCode']}"
+                elif ws == "stopped":
+                    entry["watchEnded"] = "stopped"
+                if isinstance(it.get("route"), dict):
+                    entry["route"] = it["route"]
+                out.append(entry)
+    if claude_path.is_file():
+        try:
+            raw_cc = json.loads(claude_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw_cc = None
+        if isinstance(raw_cc, dict) and isinstance(raw_cc.get("sessions"), dict):
+            for sid, sval in raw_cc["sessions"].items():
+                if not isinstance(sid, str) or not isinstance(sval, dict):
+                    continue
+                sa = norm_sec(sval.get("savedAt"))
+                if sa > 0.0 and sa < cutoff:
+                    continue
+                sitems = sval.get("items")
+                if not isinstance(sitems, list):
+                    continue
+                for it in sitems:
+                    if not isinstance(it, dict):
+                        continue
+                    iid = it.get("id")
+                    title = it.get("title")
+                    if not isinstance(iid, str) or not isinstance(title, str):
+                        continue
+                    entry = {"id": iid, "title": title, "sessionId": sid, "agentKind": "claude"}
+                    if isinstance(it.get("detail"), str):
+                        entry["detail"] = it["detail"]
+                    if isinstance(sval.get("paneId"), str):
+                        entry["paneId"] = sval["paneId"]
+                    if isinstance(sval.get("herdrSession"), str):
+                        entry["herdrSession"] = sval["herdrSession"]
+                    if isinstance(sval.get("cwd"), str):
+                        entry["cwd"] = sval["cwd"]
+                    if isinstance(it.get("route"), dict):
+                        entry["route"] = it["route"]
+                    out.append(entry)
+    print(json.dumps(out))`
+
+const parsePeerEntry = (raw: unknown): PeerOpenEntry | undefined => {
+  if (!isRecord(raw)) {
+    return undefined
+  }
+  const id = text(raw.id)
+  const title = text(raw.title)
+  if (id === undefined || title === undefined) {
+    return undefined
+  }
+  const dismissOn = Array.isArray(raw.dismissOn)
+    ? raw.dismissOn.filter((entry): entry is number => typeof entry === 'number' && Number.isInteger(entry))
+    : undefined
+  const routeRaw = raw.route
+  const routeAgent = isRecord(routeRaw) ? text(routeRaw.agent) : undefined
+  const routeRef = isRecord(routeRaw) ? text(routeRaw.ref) : undefined
+  const route: Route | undefined =
+    routeAgent !== undefined && routeRef !== undefined ? { agent: routeAgent, ref: routeRef } : undefined
+  return {
+    id,
+    title,
+    detail: text(raw.detail),
+    watch: text(raw.watch),
+    dismissOn: dismissOn && dismissOn.length > 0 ? dismissOn : undefined,
+    watchEnded: text(raw.watchEnded),
+    route,
+    sessionId: text(raw.sessionId),
+    paneId: text(raw.paneId),
+    herdrSession: text(raw.herdrSession),
+    agentName: text(raw.agentName),
+    agentKind: text(raw.agentKind),
+    cwd: text(raw.cwd),
+  }
+}
+
+const syncSharedPeersFile = async (
+  $: EngineInterface,
+  sessionId: string,
+  openItems: readonly WaitingItem[],
+): Promise<void> => {
+  try {
+    await $.process.run(
+      [
+        'python3',
+        '-c',
+        SHARED_PEERS_SCRIPT,
+        'waiting-on-you-shared-peers',
+        'write',
+        sessionId,
+        hex(JSON.stringify(openItems)),
+      ],
+      { timeoutMs: SHARED_PEERS_TIMEOUT_MS },
+    )
+  } catch {
+    // Cross-harness mirror is best-effort; $.store remains authoritative for Claude Code sessions.
+  }
+}
+
+const readSharedPeersFile = async ($: EngineInterface): Promise<PeerOpenEntry[]> => {
+  try {
+    const ran = await $.process.run(
+      ['python3', '-c', SHARED_PEERS_SCRIPT, 'waiting-on-you-shared-peers', 'read'],
+      { timeoutMs: SHARED_PEERS_TIMEOUT_MS },
+    )
+    if (ran.exitCode !== 0 || ran.stdout.trim() === '') {
+      return []
+    }
+    const parsed: unknown = JSON.parse(ran.stdout)
+    if (!Array.isArray(parsed)) {
+      return []
+    }
+    return parsed.map(parsePeerEntry).filter((entry): entry is PeerOpenEntry => entry !== undefined)
+  } catch {
+    return []
+  }
+}
+
+const syncOpenStore = async (
+  $: EngineInterface,
+  openItems: readonly WaitingItem[],
+  { writeFile = true }: { writeFile?: boolean } = {},
+): Promise<void> => {
+  const sessionId = await $.session.id()
+  const key = `open:${sessionId}`
+  if (openItems.length > 0) {
+    await $.store.set(key, { savedAt: await $.clock.now(), sessionId, items: [...openItems] })
+  } else {
+    await $.store.delete(key)
+  }
+  if (writeFile) {
+    await syncSharedPeersFile($, sessionId, openItems)
+  }
+}
+
+const collectAllOpenEntries = async (
+  $: EngineInterface,
+): Promise<{ currentSessionId: string; entries: PeerOpenEntry[] }> => {
+  const currentSessionId = await $.session.id()
+  const now = await $.clock.now()
+  const ownItems = await read($, items)
+  const merged = new Map<string, PeerOpenEntry>()
+  const put = (entry: PeerOpenEntry) => {
+    const key = `${entry.sessionId ?? ''}:${entry.id}`
+    const existing = merged.get(key)
+    if (existing === undefined) {
+      merged.set(key, entry)
+      return
+    }
+    merged.set(key, {
+      ...existing,
+      paneId: existing.paneId ?? entry.paneId,
+      herdrSession: existing.herdrSession ?? entry.herdrSession,
+      agentName: existing.agentName ?? entry.agentName,
+      agentKind: existing.agentKind ?? entry.agentKind,
+      cwd: existing.cwd ?? entry.cwd,
+      detail: existing.detail ?? entry.detail,
+      route: existing.route ?? entry.route,
+    })
+  }
+  for (const item of ownItems) {
+    put({
+      id: item.id,
+      title: item.title,
+      detail: item.detail,
+      watch: item.watch,
+      dismissOn: item.dismissOn,
+      watchEnded: item.watchEnded,
+      route: item.route,
+      sessionId: currentSessionId,
+      agentKind: 'claude',
+    })
+  }
+  for (const key of await $.store.keys()) {
+    if (!key.startsWith('open:')) {
+      continue
+    }
+    const peerSessionId = key.slice('open:'.length)
+    if (peerSessionId === currentSessionId) {
+      continue
+    }
+    const value = await $.store.get(key)
+    if (now - savedAt(value) > SAVED_FOR_MS) {
+      continue
+    }
+    for (const item of savedItems(value)) {
+      put({
+        id: item.id,
+        title: item.title,
+        detail: item.detail,
+        watch: item.watch,
+        dismissOn: item.dismissOn,
+        watchEnded: item.watchEnded,
+        route: item.route,
+        sessionId: peerSessionId,
+        agentKind: 'claude',
+      })
+    }
+  }
+  for (const ext of await readSharedPeersFile($)) {
+    put(ext)
+  }
+  return { currentSessionId, entries: [...merged.values()] }
+}
+
+const DUP_STOPWORDS = new Set([
+  'a', 'about', 'after', 'all', 'also', 'an', 'and', 'any', 'are', 'as', 'at',
+  'be', 'been', 'before', 'being', 'but', 'by', 'can', 'could', 'do',
+  'does', 'for', 'from', 'has', 'have', 'he', 'her', 'here', 'him', 'his', 'how',
+  'i', 'if', 'in', 'into', 'is', 'it', 'its', 'just', 'me', 'more', 'my', 'need',
+  'needed', 'needs', 'no', 'not', 'now', 'of', 'on', 'one', 'only', 'onto', 'or',
+  'our', 'out', 'over', 'please', 'ready', 'she', 'should', 'so', 'some', 'still',
+  'than', 'that', 'the', 'their', 'them', 'then', 'there', 'these', 'they', 'this',
+  'to', 'under', 'up', 'us', 'waiting', 'was', 'we', 'were', 'what', 'when',
+  'where', 'which', 'who', 'will', 'with', 'would', 'yes', 'you', 'your',
+])
+
+const DUP_GENERIC_COMMANDS = new Set([
+  'allowduplicate: true',
+  'allow_duplicate=true',
+  'bun test',
+  'cargo test',
+  'false',
+  'git pull',
+  'git push',
+  'git status',
+  'ls',
+  'main',
+  'make',
+  'make test',
+  'no',
+  'npm test',
+  'prefix+y',
+  'pwd',
+  'pytest',
+  'true',
+  'uv sync',
+  'yes',
+  '/woy',
+])
+
+const DUP_GENERIC_HYPHEN_WORDS = new Set([
+  'cross-session',
+  'dry-run',
+  'end-to-end',
+  'follow-up',
+  'multi-select',
+  'non-blocking',
+  'one-off',
+  'pre-commit',
+  're-run',
+  'read-only',
+  'waiting-on-you',
+])
+
+type DupFeatures = {
+  normTitle: string
+  normDetail: string
+  titleTokens: Set<string>
+  urls: Set<string>
+  repoPrRefs: Set<string>
+  barePrNums: Set<string>
+  runIds: Set<string>
+  approvalIds: Set<string>
+  commands: Set<string>
+}
+
+const normalizeProse = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+
+const normalizeUrl = (rawUrl: string): { normalized: string; repoPr?: string; prNum?: string; runId?: string } => {
+  const trimmed = rawUrl.replace(/[.,;:!?)\]}]+$/, '')
+  try {
+    const parsed = new URL(trimmed)
+    const scheme = parsed.protocol.toLowerCase()
+    const host = parsed.hostname.toLowerCase()
+    const defaultPort = (scheme === 'http:' && parsed.port === '80') || (scheme === 'https:' && parsed.port === '443')
+    const portPart = parsed.port && !defaultPort ? `:${parsed.port}` : ''
+    let pathname = parsed.pathname.replace(/\/+$/, '')
+    let repoPr: string | undefined
+    let prNum: string | undefined
+    let runId: string | undefined
+    if (host === 'github.com') {
+      const prMatch = /^\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(pull|issues)\/(\d+)(?:\/(?:files|commits|checks))?$/i.exec(
+        pathname,
+      )
+      if (prMatch?.[1] && prMatch[2] && prMatch[3]) {
+        const repo = prMatch[1].toLowerCase()
+        const kind = prMatch[2].toLowerCase()
+        prNum = prMatch[3]
+        repoPr = `${repo}#${prNum}`
+        pathname = `/${repo}/${kind}/${prNum}`
+      } else {
+        const runMatch = /^\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/actions\/runs\/(\d{6,})(?:\/job\/\d+)?$/i.exec(
+          pathname,
+        )
+        if (runMatch?.[1] && runMatch[2]) {
+          runId = runMatch[2]
+          pathname = `/${runMatch[1].toLowerCase()}/actions/runs/${runId}`
+        }
+      }
+    }
+    const keptParams = new URLSearchParams()
+    for (const [k, v] of parsed.searchParams.entries()) {
+      const low = k.toLowerCase()
+      if (!low.startsWith('utm_') && low !== 'fbclid' && low !== 'gclid') {
+        keptParams.append(k, v)
+      }
+    }
+    const query = keptParams.toString()
+    return {
+      normalized: `${scheme}//${host}${portPart}${pathname}${query ? `?${query}` : ''}`,
+      repoPr,
+      prNum,
+      runId,
+    }
+  } catch {
+    return { normalized: trimmed.toLowerCase() }
+  }
+}
+
+const extractDupFeatures = (title: string, detail?: string): DupFeatures => {
+  const normTitle = normalizeProse(title)
+  const normDetail = detail !== undefined ? normalizeProse(detail) : ''
+  const titleTokens = new Set(
+    normTitle
+      .split(/\s+/)
+      .filter(tok => tok !== '' && (tok.length >= 2 || /^\d+$/.test(tok)) && !DUP_STOPWORDS.has(tok)),
+  )
+  const fullText = detail !== undefined ? `${title}\n${detail}` : title
+  const urls = new Set<string>()
+  const repoPrRefs = new Set<string>()
+  const barePrNums = new Set<string>()
+  const runIds = new Set<string>()
+  const approvalIds = new Set<string>()
+  const commands = new Set<string>()
+
+  for (const match of fullText.matchAll(/https?:\/\/[^\s<>()[\]"'`]+/gi)) {
+    const info = normalizeUrl(match[0])
+    if (info.normalized !== '') {
+      urls.add(info.normalized)
+    }
+    if (info.repoPr !== undefined) {
+      repoPrRefs.add(info.repoPr)
+    }
+    if (info.prNum !== undefined) {
+      barePrNums.add(info.prNum)
+    }
+    if (info.runId !== undefined) {
+      runIds.add(info.runId)
+    }
+  }
+  for (const match of fullText.matchAll(/(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/g)) {
+    if (match[1] && match[2]) {
+      repoPrRefs.add(`${match[1].toLowerCase()}#${match[2]}`)
+      barePrNums.add(match[2])
+    }
+  }
+  for (const match of fullText.matchAll(/\b(?:pr|pull\s+request|issue)\s*#?(\d+)\b/gi)) {
+    if (match[1]) {
+      barePrNums.add(match[1])
+    }
+  }
+  for (const match of fullText.matchAll(/(?<![A-Za-z0-9/_-])#(\d{2,})\b/g)) {
+    if (match[1]) {
+      barePrNums.add(match[1])
+    }
+  }
+  for (const match of fullText.matchAll(/\brun(?:\s+id)?\s*[:=#]?\s*(\d{6,})\b/gi)) {
+    if (match[1]) {
+      runIds.add(match[1])
+    }
+  }
+  for (const match of fullText.matchAll(/\bscro\s+approval\s+(?:wait|approve|deny|show|status)\s+([A-Za-z0-9_-]{4,})\b/gi)) {
+    if (match[1]) {
+      approvalIds.add(match[1].toLowerCase())
+    }
+  }
+  for (const match of fullText.matchAll(/\b(?:approval|request|job|deploy|deployment)\s*(?:id|#)?\s*[:=#]?\s*([A-Za-z0-9][A-Za-z0-9_-]{5,})\b/gi)) {
+    if (match[1] && /\d/.test(match[1])) {
+      approvalIds.add(match[1].toLowerCase())
+    }
+  }
+  for (const match of fullText.matchAll(/\b(?:apr|appr|req|job|dep|tx|tok)[_-][A-Za-z0-9]{5,}\b/gi)) {
+    approvalIds.add(match[0].toLowerCase())
+  }
+  for (const match of fullText.matchAll(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi)) {
+    approvalIds.add(match[0].toLowerCase())
+  }
+  for (const match of fullText.matchAll(/\bdavid-cmd\s+(?:wait|create|run)\s+([A-Za-z0-9][A-Za-z0-9_-]+)\b/gi)) {
+    if (match[1]) {
+      commands.add(match[1].toLowerCase())
+    }
+  }
+  for (const match of fullText.matchAll(/(?:~|\$HOME|\/Users\/[^/\s]+|\/home\/[^/\s]+)\/\.local\/bin\/([A-Za-z0-9][A-Za-z0-9_-]+)/g)) {
+    if (match[1]) {
+      commands.add(match[1].toLowerCase())
+    }
+  }
+  for (const match of fullText.matchAll(/\brun\s+`?([a-z][a-z0-9]*(?:-[a-z0-9]+)+)`?/gi)) {
+    const word = match[1]?.toLowerCase()
+    if (word !== undefined && !DUP_GENERIC_HYPHEN_WORDS.has(word)) {
+      commands.add(word)
+    }
+  }
+  for (const match of fullText.matchAll(/`([^`\n]{3,120})`/g)) {
+    let span = (match[1] ?? '').trim().replace(/\s+/g, ' ')
+    if (span.startsWith('$ ')) {
+      span = span.slice(2).trim()
+    }
+    const lowered = span.toLowerCase()
+    if (lowered === '' || DUP_GENERIC_COMMANDS.has(lowered) || lowered.startsWith('-')) {
+      continue
+    }
+    if (
+      lowered.includes(' ') ||
+      ((lowered.includes('_') || lowered.includes('-')) && lowered.length >= 4 && !DUP_GENERIC_HYPHEN_WORDS.has(lowered))
+    ) {
+      commands.add(lowered)
+    }
+  }
+
+  return { normTitle, normDetail, titleTokens, urls, repoPrRefs, barePrNums, runIds, approvalIds, commands }
+}
+
+const sortedShared = (left: ReadonlySet<string>, right: ReadonlySet<string>): string[] =>
+  [...left].filter(entry => right.has(entry)).sort()
+
+const matchDuplicateReasons = (title: string, detail: string | undefined, peer: PeerOpenEntry): string[] => {
+  const cand = extractDupFeatures(title, detail)
+  const other = extractDupFeatures(peer.title, peer.detail)
+  const reasons: string[] = []
+
+  const sharedUrls = sortedShared(cand.urls, other.urls)
+  if (sharedUrls[0] !== undefined) {
+    reasons.push(`matching URL ${sharedUrls[0]}`)
+  }
+  let prConflict = false
+  if (cand.repoPrRefs.size > 0 && other.repoPrRefs.size > 0) {
+    const sharedRepoPrs = sortedShared(cand.repoPrRefs, other.repoPrRefs)
+    if (sharedRepoPrs[0] !== undefined) {
+      reasons.push(`matching PR/issue ${sharedRepoPrs[0]}`)
+    } else {
+      prConflict = true
+    }
+  } else if (cand.barePrNums.size > 0 && other.barePrNums.size > 0) {
+    const sharedNums = sortedShared(cand.barePrNums, other.barePrNums)
+    if (sharedNums[0] !== undefined) {
+      reasons.push(`matching PR/issue #${sharedNums[0]}`)
+    } else {
+      prConflict = true
+    }
+  }
+  const sharedRuns = sortedShared(cand.runIds, other.runIds)
+  if (sharedRuns[0] !== undefined) {
+    reasons.push(`matching run ID ${sharedRuns[0]}`)
+  }
+  const sharedIds = sortedShared(cand.approvalIds, other.approvalIds)
+  if (sharedIds[0] !== undefined) {
+    reasons.push(`matching ID ${sharedIds[0]}`)
+  }
+  const sharedCmds = sortedShared(cand.commands, other.commands)
+  if (sharedCmds[0] !== undefined) {
+    reasons.push(`matching command \`${sharedCmds[0]}\``)
+  }
+  if (reasons.length > 0) {
+    return reasons
+  }
+
+  const hasConflict =
+    prConflict ||
+    (cand.runIds.size > 0 && other.runIds.size > 0 && sharedRuns.length === 0) ||
+    (cand.approvalIds.size > 0 && other.approvalIds.size > 0 && sharedIds.length === 0) ||
+    (cand.urls.size > 0 && other.urls.size > 0 && sharedUrls.length === 0) ||
+    (cand.commands.size > 0 && other.commands.size > 0 && sharedCmds.length === 0)
+  if (hasConflict) {
+    return []
+  }
+
+  if (cand.normTitle.length >= 3 && cand.normTitle === other.normTitle) {
+    return ['same title']
+  }
+  if (cand.titleTokens.size > 0 && other.titleTokens.size > 0) {
+    const sharedTokens = sortedShared(cand.titleTokens, other.titleTokens)
+    const unionSize = cand.titleTokens.size + other.titleTokens.size - sharedTokens.length
+    const minLen = Math.min(cand.titleTokens.size, other.titleTokens.size)
+    if (
+      (sharedTokens.length >= 2 && sharedTokens.length / unionSize >= 0.6) ||
+      (minLen >= 3 && sharedTokens.length / minLen >= 0.8)
+    ) {
+      return ['similar title']
+    }
+  }
+  if (cand.normDetail.length >= 24 && cand.normDetail === other.normDetail) {
+    return ['same detail']
+  }
+  return []
+}
+
+const findDuplicatePeers = (
+  title: string,
+  detail: string | undefined,
+  entries: readonly PeerOpenEntry[],
+): DuplicatePeerMatch[] => {
+  const matches: DuplicatePeerMatch[] = []
+  for (const entry of entries) {
+    const reasons = matchDuplicateReasons(title, detail, entry)
+    if (reasons.length > 0) {
+      matches.push({ entry, reasons })
+    }
+  }
+  return matches
+}
+
+const formatOwnerTag = (entry: PeerOpenEntry, currentSessionId: string): string => {
+  const parts: string[] = []
+  if (entry.sessionId !== undefined && entry.sessionId === currentSessionId) {
+    parts.push('this session')
+  }
+  if (entry.agentName !== undefined && entry.agentKind !== undefined) {
+    parts.push(`agent: ${entry.agentName} (${entry.agentKind})`)
+  } else if (entry.agentName !== undefined) {
+    parts.push(`agent: ${entry.agentName}`)
+  } else if (entry.agentKind !== undefined) {
+    parts.push(`agent: ${entry.agentKind}`)
+  }
+  if (entry.paneId !== undefined) {
+    const paneTag =
+      entry.herdrSession !== undefined && entry.herdrSession !== 'default'
+        ? `${entry.herdrSession}/${entry.paneId}`
+        : entry.paneId
+    parts.push(`pane: ${paneTag}`)
+  }
+  if (entry.sessionId !== undefined) {
+    parts.push(`session: ${entry.sessionId}`)
+  }
+  if (parts.length === 0) {
+    const base = entry.cwd?.split('/').filter(Boolean).pop()
+    parts.push(base ? `cwd: ${base}` : 'unattributed')
+  }
+  if (entry.route !== undefined) {
+    parts.push(`route: ${entry.route.agent}`)
+  }
+  return parts.join(', ')
+}
+
+const peerWatchLine = (entry: PeerOpenEntry): string | undefined =>
+  entry.watch === undefined
+    ? undefined
+    : entry.watchEnded !== undefined
+      ? `watch ${entry.watchEnded}`
+      : `clears itself when its watch exits${entry.dismissOn === undefined ? '' : ` ${entry.dismissOn.join(' or ')}`}`
+
+const formatDuplicateWarning = (matches: readonly DuplicatePeerMatch[], currentSessionId: string): string => {
+  const lines = ['Not added: possible duplicate of existing open waiting-on-you item(s):']
+  for (const match of matches) {
+    const owner = formatOwnerTag(match.entry, currentSessionId)
+    lines.push(`- [${match.entry.id}] ${match.entry.title} (owner: ${owner}; matched: ${match.reasons.join(', ')})`)
+  }
+  lines.push(
+    'Check whether that existing item already covers your ask (or call list(all: true) to inspect all open items). If this is a distinct ask, call add with allowDuplicate: true.',
+  )
+  return lines.join('\n')
+}
+
 const toggleSelection = async ($: EngineInterface, id: string, index: number): Promise<void> => {
   await update($, selections, current => {
     const existing = current[id] ?? []
@@ -409,14 +1125,14 @@ const toggleSelection = async ($: EngineInterface, id: string, index: number): P
 // False when the item was gone already, as on a second press before the redraw.
 const take = async ($: EngineInterface, id: string): Promise<boolean> => {
   let isTaken = false
-  let remainingCount = 0
+  let remainingItems: WaitingItem[] = []
   await update(
     $,
     items,
     all => {
       const left = all.filter(one => one.id !== id)
       isTaken = left.length < all.length
-      remainingCount = left.length
+      remainingItems = left
       return left
     },
     { lasts: 'transcript' },
@@ -430,8 +1146,9 @@ const take = async ($: EngineInterface, id: string): Promise<boolean> => {
   })
   await setDraft($, id, '')
   if (isTaken) {
-    await syncHerdr($, remainingCount)
-    if (remainingCount === 0) {
+    await syncOpenStore($, remainingItems)
+    await syncHerdr($, remainingItems.length)
+    if (remainingItems.length === 0) {
       await $.ui.close({ id: PANE })
     }
   }
@@ -590,7 +1307,7 @@ export const register: Register = on => {
     for (const key of await $.store.keys()) {
       const value = await $.store.get(key)
       if (
-        (key.startsWith('items:') || key.startsWith('dismissed:') || key.startsWith('drafts:')) &&
+        (key.startsWith('items:') || key.startsWith('dismissed:') || key.startsWith('drafts:') || key.startsWith('open:')) &&
         now - savedAt(value) > SAVED_FOR_MS
       ) {
         await $.store.delete(key)
@@ -638,7 +1355,10 @@ export const register: Register = on => {
       ),
     )
     if (openItems.length > 0) {
+      await syncOpenStore($, openItems)
       void $.ui.open(openFull)
+    } else if ((await $.store.get(await openKey($))) !== undefined) {
+      await syncOpenStore($, openItems)
     }
     await syncHerdr($, openItems.length)
     await $.tool.register({
@@ -654,6 +1374,7 @@ export const register: Register = on => {
         'A prompt tells you when the user answers, with the answer.',
         'Never ask for a secret this way: the answer lands in the transcript.',
         'Call resolve if you see the item done first, or it stops mattering.',
+        'Checks open items across all sessions for likely duplicates and rejects matches unless allowDuplicate is true.',
         'When a background task you started watches for the thing itself (a PR merging, an approval), pass its id as watch: the item clears itself when the task exits with a code in dismissOn, or with any code when dismissOn is omitted. A stopped task leaves the item.',
         "The task's notification then tells you whether the item cleared.",
         'With route, a press on an option with no note goes straight to the agent the route names, and you read that it went beside your next prompt. Any other answer, or a relay that fails, reaches you as a prompt.',
@@ -686,6 +1407,11 @@ export const register: Register = on => {
             type: 'boolean',
             description: 'The answer is a typed value: the item shows no done button. Ignored when options are given.',
           },
+          allowDuplicate: {
+            type: 'boolean',
+            description:
+              'Set true to add the item even when an open item in this or another session looks like a duplicate.',
+          },
           watch: {
             type: 'string',
             description:
@@ -715,11 +1441,26 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'resolve',
       isDeferred: false,
-      description: `Take an item off the "${TITLE}" pane: you saw it done, or it no longer matters. Not needed after the user answers it.`,
+      description: `Take an item off the "${TITLE}" pane: you saw it done, or it no longer matters. Not needed after the user answers it. Only removes items owned by this session.`,
       inputSchema: {
         type: 'object',
         properties: { id: { type: 'string', description: 'The id add returned.' } },
         required: ['id'],
+      },
+    })
+    await $.tool.register({
+      name: 'list',
+      isDeferred: false,
+      description: `List currently open items on the "${TITLE}" pane. By default returns only this session's open items; pass all: true to inspect open items across all sessions in the shared store, tagged with owning session, agent, and pane.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          all: {
+            type: 'boolean',
+            description:
+              'When true, list open items across all sessions in the shared store with owner metadata. Defaults to false (this session only).',
+          },
+        },
       },
     })
 
@@ -755,7 +1496,7 @@ export const register: Register = on => {
       }
       if (settle(await read($, items), ends).notes.length > 0) {
         let isEmptied = false
-        let remainingCount = 0
+        let remainingItems: WaitingItem[] = []
         let countChanged = false
         await update(
           $,
@@ -764,14 +1505,15 @@ export const register: Register = on => {
             const settled = settle(all, ends)
             notes.splice(asides.length, Infinity, ...settled.notes)
             isEmptied = all.length > 0 && settled.left.length === 0
-            remainingCount = settled.left.length
+            remainingItems = settled.left
             countChanged = settled.left.length !== all.length
             return settled.left
           },
           { lasts: 'transcript' },
         )
         if (countChanged) {
-          await syncHerdr($, remainingCount)
+          await syncOpenStore($, remainingItems)
+          await syncHerdr($, remainingItems.length)
         }
         if (isEmptied) {
           await $.ui.close({ id: PANE })
@@ -788,7 +1530,7 @@ export const register: Register = on => {
   })
 
   // The answer goes to the main session's prompt, which a subagent never reads.
-  for (const tool of ['mcp__waiting-on-you__add', 'mcp__waiting-on-you__resolve']) {
+  for (const tool of ['mcp__waiting-on-you__add', 'mcp__waiting-on-you__resolve', 'mcp__waiting-on-you__list']) {
     on('tool.offer', { tool }, ($, e, next) => (e.agentId === undefined ? next(e) : { isOffered: false }))
   }
 
@@ -810,19 +1552,27 @@ export const register: Register = on => {
     if (ended !== undefined) {
       return { deny: `task ${item.watch} already ${describeEnd(ended)}; add the item without watch if the user still needs to act` }
     }
+    if (e.allowDuplicate !== true) {
+      const { currentSessionId, entries } = await collectAllOpenEntries($)
+      const matches = findDuplicatePeers(item.title, item.detail, entries)
+      if (matches.length > 0) {
+        return { deny: formatDuplicateWarning(matches, currentSessionId) }
+      }
+    }
     const createdAt = await $.clock.now()
-    let openCount = 0
+    let updatedItems: WaitingItem[] = []
     await update(
       $,
       items,
       list => {
         const nextList = [...list, { ...item, createdAt }]
-        openCount = nextList.length
+        updatedItems = nextList
         return nextList
       },
       { lasts: 'transcript' },
     )
-    await syncHerdr($, openCount)
+    await syncOpenStore($, updatedItems)
+    await syncHerdr($, updatedItems.length)
     void $.ui.open(openFull)
 
     return {
@@ -834,25 +1584,60 @@ export const register: Register = on => {
     const id = text(e.id)
     const list = await read($, items)
     if (!list.some(item => item.id === id)) {
+      if (id !== undefined) {
+        const { currentSessionId, entries } = await collectAllOpenEntries($)
+        const peer = entries.find(entry => entry.id === id)
+        if (peer !== undefined) {
+          return {
+            deny: `Item ${id} belongs to another session (${formatOwnerTag(peer, currentSessionId)}); resolve only removes items owned by this session.`,
+          }
+        }
+      }
       return { deny: `no item ${id ?? ''} on the pane` }
     }
-    let remainingCount = 0
+    let remainingItems: WaitingItem[] = []
     await update(
       $,
       items,
       all => {
         const left = all.filter(item => item.id !== id)
-        remainingCount = left.length
+        remainingItems = left
         return left
       },
       { lasts: 'transcript' },
     )
-    await syncHerdr($, remainingCount)
-    if (remainingCount === 0) {
+    await syncOpenStore($, remainingItems)
+    await syncHerdr($, remainingItems.length)
+    if (remainingItems.length === 0) {
       await $.ui.close({ id: PANE })
     }
 
     return { result: `Removed ${id}.` }
+  })
+
+  on('tool.run', { tool: LIST }, async ($, e) => {
+    if (e.all === true) {
+      const { currentSessionId, entries } = await collectAllOpenEntries($)
+      if (entries.length === 0) {
+        return { result: 'Nothing waiting on you.' }
+      }
+      const lines = entries.map(entry => {
+        const owner = formatOwnerTag(entry, currentSessionId)
+        const wl = peerWatchLine(entry)
+        const meta = wl !== undefined ? `owner: ${owner}; ${wl}` : `owner: ${owner}`
+        return `- [${entry.id}] ${entry.title} (${meta})`
+      })
+      return { result: lines.join('\n') }
+    }
+    const list = await read($, items)
+    if (list.length === 0) {
+      return { result: 'Nothing waiting on you.' }
+    }
+    const lines = list.map(item => {
+      const wl = watchLine(item)
+      return `- [${item.id}] ${item.title}${wl !== undefined ? ` (${wl})` : ''}`
+    })
+    return { result: lines.join('\n') }
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {

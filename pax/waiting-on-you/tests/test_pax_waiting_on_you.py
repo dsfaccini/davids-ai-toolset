@@ -670,5 +670,47 @@ class PaxWaitingOnYouTest(unittest.TestCase):
             f'The user picked "fsn1", "nbg1" on the "Waiting on you" pane: Pick regions [{item_id}]\nNote: EU',
         )
 
+    def test_list_all_duplicate_detection_and_scoped_resolve(self) -> None:
+        peer = store.add_item(
+            title="Approve scro PR #88",
+            detail="https://github.com/dsfaccini/scro/pull/88",
+            pane_id="w2:p9",
+            conversation_id="peer-conv-1",
+            use_environment=False,
+        )
+        plugin, _ = self._plugin(conversation_id="pax-conv-1")
+        add_fn = self._tool(plugin, "waiting_on_you_add")
+        list_fn = self._tool(plugin, "waiting_on_you_list")
+        resolve_fn = self._tool(plugin, "waiting_on_you_resolve")
+        cmd = plugin.get_commands()[0]
+
+        # Default list stays scoped to this session.
+        self.assertEqual(list_fn(), "Nothing waiting on you.")
+        self.assertEqual(list_fn(all=False), "Nothing waiting on you.")
+
+        # all=True returns peer items with owner metadata.
+        all_out = list_fn(all=True)
+        self.assertIn(peer.id, all_out)
+        self.assertIn("pane: w2:p9", all_out)
+        self.assertIn("session: peer-conv-1", all_out)
+        self.assertIn(peer.id, cmd.handler(["list", "--all"]))
+
+        # Duplicate add is rejected with structured warning; distinct add and allow_duplicate=True succeed.
+        dup = add_fn(title="Merge PR #88")
+        self.assertIn("Not added: possible duplicate", dup)
+        self.assertIn(peer.id, dup)
+        self.assertIn("allow_duplicate=True", dup)
+
+        distinct = add_fn(title="Merge PR #89")
+        self.assertIn("Added as ", distinct)
+
+        override = add_fn(title="Merge PR #88", allow_duplicate=True)
+        self.assertIn("Added as ", override)
+
+        # Resolve refuses peer item and keeps it open.
+        denied = resolve_fn(id=peer.id)
+        self.assertIn("belongs to another session", denied)
+        self.assertEqual(len(store.list_items(conversation_id="peer-conv-1")), 1)
+
 if __name__ == "__main__":
     unittest.main()

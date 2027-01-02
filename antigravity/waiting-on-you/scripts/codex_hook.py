@@ -22,7 +22,9 @@ def handle_hook(payload: dict[str, object]) -> dict[str, object]:
                 "hookEventName": event,
                 "additionalContext": (
                     "In the main thread, call the waiting-on-you plugin's woy add tool when you need "
-                    "an action or answer from the user and can keep working while they respond."
+                    "an action or answer from the user and can keep working while they respond. "
+                    "Call woy list with all: true to inspect open items across sessions before adding "
+                    "an ask a peer agent may already have raised."
                 ),
             },
         }

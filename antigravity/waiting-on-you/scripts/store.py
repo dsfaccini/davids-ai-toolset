@@ -10,6 +10,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -20,6 +21,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 SAVED_FOR_SECONDS = 30 * 24 * 60 * 60
 # A note longer than this goes to a file in replies_dir() instead of the agent's context; the
@@ -418,6 +420,406 @@ def images_dir() -> Path:
 
 def replies_dir() -> Path:
     return state_file_path().parent / "replies"
+
+
+def claude_open_file_path() -> Path:
+    """Read-only sibling snapshot written by the Claude Code waiting-on-you mod for cross-harness awareness."""
+    return state_file_path().parent / "claude-open.json"
+
+
+@dataclass(frozen=True)
+class OpenItemEntry:
+    """An open waiting-on-you item together with its external harness tag when read from a peer store."""
+
+    item: WaitingItem
+    harness: str | None = None
+
+
+@dataclass(frozen=True)
+class DuplicateMatch:
+    """An existing open item that likely duplicates a candidate `add` call."""
+
+    item: WaitingItem
+    reasons: tuple[str, ...]
+    harness: str | None = None
+
+
+class DuplicateItemError(ValueError):
+    """Raised by `add_item(..., check_duplicates=True)` when open items likely duplicate the request."""
+
+    def __init__(self, matches: tuple[DuplicateMatch, ...]) -> None:
+        self.matches = matches
+        super().__init__("possible duplicate of existing open waiting-on-you item(s)")
+
+
+_STOPWORDS = frozenset({
+    "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at",
+    "be", "been", "before", "being", "but", "by", "can", "could", "do",
+    "does", "for", "from", "has", "have", "he", "her", "here", "him", "his", "how",
+    "i", "if", "in", "into", "is", "it", "its", "just", "me", "more", "my", "need",
+    "needed", "needs", "no", "not", "now", "of", "on", "one", "only", "onto", "or",
+    "our", "out", "over", "please", "ready", "she", "should", "so", "some", "still",
+    "than", "that", "the", "their", "them", "then", "there", "these", "they", "this",
+    "to", "under", "up", "us", "waiting", "was", "we", "were", "what", "when",
+    "where", "which", "who", "will", "with", "would", "yes", "you", "your",
+})
+
+_GENERIC_COMMANDS = frozenset({
+    "allowduplicate: true",
+    "allow_duplicate=true",
+    "bun test",
+    "cargo test",
+    "false",
+    "git pull",
+    "git push",
+    "git status",
+    "ls",
+    "main",
+    "make",
+    "make test",
+    "no",
+    "npm test",
+    "prefix+y",
+    "pwd",
+    "pytest",
+    "true",
+    "uv sync",
+    "yes",
+    "/woy",
+})
+
+_GENERIC_HYPHEN_WORDS = frozenset({
+    "cross-session",
+    "dry-run",
+    "end-to-end",
+    "follow-up",
+    "multi-select",
+    "non-blocking",
+    "one-off",
+    "pre-commit",
+    "re-run",
+    "read-only",
+    "waiting-on-you",
+})
+
+_URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'`]+", re.IGNORECASE)
+_GH_PR_ISSUE_PATH_RE = re.compile(
+    r"^/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(pull|issues)/(\d+)(?:/(?:files|commits|checks))?/?$",
+    re.IGNORECASE,
+)
+_GH_RUN_PATH_RE = re.compile(
+    r"^/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/(\d{6,})(?:/job/\d+)?/?$",
+    re.IGNORECASE,
+)
+_REPO_PR_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
+_EXPLICIT_PR_RE = re.compile(r"\b(?:pr|pull\s+request|issue)\s*#?(\d+)\b", re.IGNORECASE)
+_BARE_HASH_NUM_RE = re.compile(r"(?<![A-Za-z0-9/_-])#(\d{2,})\b")
+_RUN_ID_RE = re.compile(r"\brun(?:\s+id)?\s*[:=#]?\s*(\d{6,})\b", re.IGNORECASE)
+_SCRO_APPROVAL_RE = re.compile(
+    r"\bscro\s+approval\s+(?:wait|approve|deny|show|status)\s+([A-Za-z0-9_-]{4,})\b",
+    re.IGNORECASE,
+)
+_LABELED_ID_RE = re.compile(
+    r"\b(?:approval|request|job|deploy|deployment)\s*(?:id|#)?\s*[:=#]?\s*([A-Za-z0-9][A-Za-z0-9_-]{5,})\b",
+    re.IGNORECASE,
+)
+_PREFIXED_ID_RE = re.compile(r"\b(?:apr|appr|req|job|dep|tx|tok)[_-][A-Za-z0-9]{5,}\b", re.IGNORECASE)
+_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+_DAVID_CMD_RE = re.compile(r"\bdavid-cmd\s+(?:wait|create|run)\s+([A-Za-z0-9][A-Za-z0-9_-]+)\b", re.IGNORECASE)
+_LOCAL_BIN_RE = re.compile(r"(?:~|\$HOME|/Users/[^/\s]+|/home/[^/\s]+)/\.local/bin/([A-Za-z0-9][A-Za-z0-9_-]+)")
+_RUN_HYPHEN_CMD_RE = re.compile(r"\brun\s+`?([a-z][a-z0-9]*(?:-[a-z0-9]+)+)`?", re.IGNORECASE)
+_BACKTICK_RE = re.compile(r"`([^`\n]{3,120})`")
+_TRACKING_PARAMS = frozenset({"fbclid", "gclid"})
+
+
+@dataclass(frozen=True)
+class _DupFeatures:
+    norm_title: str
+    norm_detail: str
+    title_tokens: frozenset[str]
+    urls: frozenset[str]
+    repo_pr_refs: frozenset[tuple[str, str]]
+    bare_pr_nums: frozenset[str]
+    run_ids: frozenset[str]
+    approval_ids: frozenset[str]
+    commands: frozenset[str]
+
+
+def _normalize_prose(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def _normalize_url(raw_url: str) -> tuple[str, tuple[str, str] | None, str | None]:
+    trimmed = raw_url.rstrip(".,;:!?)]}")
+    parts = urlsplit(trimmed)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        netloc = f"{host}:{port}"
+    else:
+        netloc = host
+    path = parts.path.rstrip("/")
+    repo_pr: tuple[str, str] | None = None
+    run_id: str | None = None
+    if host == "github.com":
+        pr_match = _GH_PR_ISSUE_PATH_RE.match(path)
+        if pr_match is not None:
+            repo = pr_match.group(1).lower()
+            kind = pr_match.group(2).lower()
+            num = pr_match.group(3)
+            repo_pr = (repo, num)
+            path = f"/{repo}/{kind}/{num}"
+        else:
+            run_match = _GH_RUN_PATH_RE.match(path)
+            if run_match is not None:
+                repo = run_match.group(1).lower()
+                run_id = run_match.group(2)
+                path = f"/{repo}/actions/runs/{run_id}"
+    query_pairs = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_PARAMS
+    ]
+    query = urlencode(query_pairs)
+    normalized = urlunsplit((scheme, netloc, path, query, ""))
+    return normalized, repo_pr, run_id
+
+
+def _extract_dup_features(title: str, detail: str | None) -> _DupFeatures:
+    norm_title = _normalize_prose(title)
+    norm_detail = _normalize_prose(detail) if detail else ""
+    title_tokens = frozenset(
+        tok for tok in norm_title.split() if (len(tok) >= 2 or tok.isdigit()) and tok not in _STOPWORDS
+    )
+    full_text = f"{title}\n{detail}" if detail else title
+
+    urls: set[str] = set()
+    repo_pr_refs: set[tuple[str, str]] = set()
+    bare_pr_nums: set[str] = set()
+    run_ids: set[str] = set()
+    approval_ids: set[str] = set()
+    commands: set[str] = set()
+
+    for match in _URL_RE.finditer(full_text):
+        norm_url, repo_pr, run_id = _normalize_url(match.group(0))
+        if norm_url:
+            urls.add(norm_url)
+        if repo_pr is not None:
+            repo_pr_refs.add(repo_pr)
+            bare_pr_nums.add(repo_pr[1])
+        if run_id is not None:
+            run_ids.add(run_id)
+
+    for match in _REPO_PR_RE.finditer(full_text):
+        repo = match.group(1).lower()
+        num = match.group(2)
+        repo_pr_refs.add((repo, num))
+        bare_pr_nums.add(num)
+
+    for match in _EXPLICIT_PR_RE.finditer(full_text):
+        bare_pr_nums.add(match.group(1))
+
+    for match in _BARE_HASH_NUM_RE.finditer(full_text):
+        bare_pr_nums.add(match.group(1))
+
+    for match in _RUN_ID_RE.finditer(full_text):
+        run_ids.add(match.group(1))
+
+    for match in _SCRO_APPROVAL_RE.finditer(full_text):
+        approval_ids.add(match.group(1).lower())
+
+    for match in _LABELED_ID_RE.finditer(full_text):
+        token = match.group(1).lower()
+        if any(ch.isdigit() for ch in token):
+            approval_ids.add(token)
+
+    for match in _PREFIXED_ID_RE.finditer(full_text):
+        approval_ids.add(match.group(0).lower())
+
+    for match in _UUID_RE.finditer(full_text):
+        approval_ids.add(match.group(0).lower())
+
+    for match in _DAVID_CMD_RE.finditer(full_text):
+        commands.add(match.group(1).lower())
+
+    for match in _LOCAL_BIN_RE.finditer(full_text):
+        commands.add(match.group(1).lower())
+
+    for match in _RUN_HYPHEN_CMD_RE.finditer(full_text):
+        word = match.group(1).lower()
+        if word not in _GENERIC_HYPHEN_WORDS:
+            commands.add(word)
+
+    for match in _BACKTICK_RE.finditer(full_text):
+        span = " ".join(match.group(1).strip().split())
+        if span.startswith("$ "):
+            span = span[2:].strip()
+        lowered = span.lower()
+        if not lowered or lowered in _GENERIC_COMMANDS or lowered.startswith("-"):
+            continue
+        if " " in lowered or (("_" in lowered or "-" in lowered) and len(lowered) >= 4 and lowered not in _GENERIC_HYPHEN_WORDS):
+            commands.add(lowered)
+
+    return _DupFeatures(
+        norm_title=norm_title,
+        norm_detail=norm_detail,
+        title_tokens=title_tokens,
+        urls=frozenset(urls),
+        repo_pr_refs=frozenset(repo_pr_refs),
+        bare_pr_nums=frozenset(bare_pr_nums),
+        run_ids=frozenset(run_ids),
+        approval_ids=frozenset(approval_ids),
+        commands=frozenset(commands),
+    )
+
+
+def match_duplicate_reasons(title: str, detail: str | None, existing: WaitingItem) -> tuple[str, ...]:
+    """Return human-readable duplicate reasons when `(title, detail)` likely duplicates `existing`, else `()`."""
+    cand = _extract_dup_features(title, detail)
+    other = _extract_dup_features(existing.title, existing.detail)
+    reasons: list[str] = []
+
+    shared_urls = sorted(cand.urls & other.urls)
+    if shared_urls:
+        reasons.append(f"matching URL {shared_urls[0]}")
+
+    pr_conflict = False
+    if cand.repo_pr_refs and other.repo_pr_refs:
+        shared_repo_prs = sorted(cand.repo_pr_refs & other.repo_pr_refs)
+        if shared_repo_prs:
+            repo, num = shared_repo_prs[0]
+            reasons.append(f"matching PR/issue {repo}#{num}")
+        else:
+            pr_conflict = True
+    elif cand.bare_pr_nums and other.bare_pr_nums:
+        shared_nums = sorted(cand.bare_pr_nums & other.bare_pr_nums)
+        if shared_nums:
+            reasons.append(f"matching PR/issue #{shared_nums[0]}")
+        else:
+            pr_conflict = True
+
+    shared_runs = sorted(cand.run_ids & other.run_ids)
+    if shared_runs:
+        reasons.append(f"matching run ID {shared_runs[0]}")
+
+    shared_ids = sorted(cand.approval_ids & other.approval_ids)
+    if shared_ids:
+        reasons.append(f"matching ID {shared_ids[0]}")
+
+    shared_cmds = sorted(cand.commands & other.commands)
+    if shared_cmds:
+        reasons.append(f"matching command `{shared_cmds[0]}`")
+
+    if reasons:
+        return tuple(reasons)
+
+    # Disjoint explicit identifiers of the same kind mean two distinct targets (e.g. PR #42 vs PR #43).
+    has_conflict = (
+        pr_conflict
+        or (bool(cand.run_ids) and bool(other.run_ids) and not shared_runs)
+        or (bool(cand.approval_ids) and bool(other.approval_ids) and not shared_ids)
+        or (bool(cand.urls) and bool(other.urls) and not shared_urls)
+        or (bool(cand.commands) and bool(other.commands) and not shared_cmds)
+    )
+    if has_conflict:
+        return ()
+
+    if cand.norm_title and len(cand.norm_title) >= 3 and cand.norm_title == other.norm_title:
+        return ("same title",)
+
+    if cand.title_tokens and other.title_tokens:
+        shared_tokens = cand.title_tokens & other.title_tokens
+        union_tokens = cand.title_tokens | other.title_tokens
+        min_len = min(len(cand.title_tokens), len(other.title_tokens))
+        if (len(shared_tokens) >= 2 and len(shared_tokens) / len(union_tokens) >= 0.6) or (
+            min_len >= 3 and len(shared_tokens) / min_len >= 0.8
+        ):
+            return ("similar title",)
+
+    if cand.norm_detail and len(cand.norm_detail) >= 24 and cand.norm_detail == other.norm_detail:
+        return ("same detail",)
+
+    return ()
+
+
+def _normalize_epoch_seconds(raw: object) -> float:
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return 0.0
+    value = float(raw)
+    if value > 1e11:
+        return value / 1000.0
+    return value
+
+
+def _load_claude_open_entries(now: float) -> list[OpenItemEntry]:
+    """Read open Claude Code items mirrored to `claude-open.json` (read-only, non-fatal on missing/corrupt)."""
+    path = claude_open_file_path()
+    if not path.is_file():
+        return []
+    try:
+        raw: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    sessions = raw.get("sessions")
+    if not isinstance(sessions, dict):
+        return []
+    cutoff = now - SAVED_FOR_SECONDS
+    entries: list[OpenItemEntry] = []
+    for session_id, sess_val in sessions.items():
+        if not isinstance(session_id, str) or not isinstance(sess_val, dict):
+            continue
+        saved_at = _normalize_epoch_seconds(sess_val.get("savedAt"))
+        if saved_at > 0.0 and saved_at < cutoff:
+            continue
+        sess_pane = clean_text(sess_val.get("paneId"))
+        sess_herdr = clean_text(sess_val.get("herdrSession"))
+        sess_cwd = clean_text(sess_val.get("cwd"))
+        raw_items = sess_val.get("items")
+        if not isinstance(raw_items, list):
+            continue
+        for raw_item in raw_items:
+            if not isinstance(raw_item, dict):
+                continue
+            item_dict = dict(raw_item)
+            item_dict.setdefault("conversationId", session_id)
+            if sess_pane is not None:
+                item_dict.setdefault("paneId", sess_pane)
+            if sess_herdr is not None:
+                item_dict.setdefault("herdrSession", sess_herdr)
+            if sess_cwd is not None:
+                item_dict.setdefault("cwd", sess_cwd)
+            if "createdAt" in item_dict:
+                item_dict["createdAt"] = _normalize_epoch_seconds(item_dict.get("createdAt"))
+            parsed = WaitingItem.from_dict(item_dict)
+            if parsed is not None and (parsed.created_at == 0.0 or parsed.created_at >= cutoff):
+                entries.append(OpenItemEntry(item=parsed, harness="claude"))
+    return entries
+
+
+def find_duplicate_items(
+    title: str,
+    detail: str | None = None,
+    *,
+    entries: Sequence[OpenItemEntry] | None = None,
+) -> list[DuplicateMatch]:
+    """Scan open items across all sessions in the shared store for likely duplicates of `(title, detail)`."""
+    cleaned_title = clean_text(title)
+    if cleaned_title is None:
+        return []
+    cleaned_detail = clean_text(detail)
+    pool = list_all_open_entries() if entries is None else entries
+    matches: list[DuplicateMatch] = []
+    for entry in pool:
+        reasons = match_duplicate_reasons(cleaned_title, cleaned_detail, entry.item)
+        if reasons:
+            matches.append(DuplicateMatch(item=entry.item, reasons=reasons, harness=entry.harness))
+    return matches
 
 
 def _clean_choice_indices(value: object, max_options: int | None = None) -> tuple[int, ...]:
@@ -1060,9 +1462,11 @@ def add_item(
     *,
     herdr_session: str | None = None,
     use_environment: bool = True,
+    check_duplicates: bool = False,
 ) -> WaitingItem:
     """Add an item. With `watch`, the `WatchPoller` named by `watch_owner` polls that background task. With
-    `route`, `answer_item` sends a pressed option with no note through woy-relay."""
+    `route`, `answer_item` sends a pressed option with no note through woy-relay. With `check_duplicates=True`,
+    scans open items across all sessions under the state lock and raises `DuplicateItemError` on a match."""
     cleaned_title = clean_text(title)
     if cleaned_title is None:
         raise ValueError("title is required")
@@ -1076,9 +1480,16 @@ def add_item(
         resolved_session = resolved_session or current_herdr_session()
     resolved_cwd = clean_text(cwd) or os.getcwd()
     cleaned_watch = clean_text(watch)
+    cleaned_detail = clean_text(detail)
 
     now = time.time()
     with _locked_state(now) as (path, state):
+        if check_duplicates:
+            all_entries = [OpenItemEntry(item=existing) for existing in state.items]
+            all_entries.extend(_load_claude_open_entries(now))
+            dup_matches = find_duplicate_items(cleaned_title, cleaned_detail, entries=all_entries)
+            if dup_matches:
+                raise DuplicateItemError(tuple(dup_matches))
         if resolved_conv is None and resolved_pane is not None:
             recorded_entry = _lookup_pane_session_entry(state.pane_sessions, resolved_pane, resolved_session)
             if recorded_entry is not None:
@@ -1102,7 +1513,7 @@ def add_item(
         item = WaitingItem(
             id=item_id,
             title=cleaned_title,
-            detail=clean_text(detail),
+            detail=cleaned_detail,
             unblocks=clean_text(unblocks),
             options=options,
             multi_select=resolved_multi_select,
@@ -1131,7 +1542,38 @@ def add_item(
     return item
 
 
-def resolve_item(item_id: str, *, conversation_id: str | None = None) -> WaitingItem | None:
+def is_item_owned_by(
+    item: WaitingItem,
+    *,
+    conversation_id: str | None = None,
+    pane_id: str | None = None,
+    herdr_session: str | None = None,
+) -> bool:
+    """Whether `item` belongs to the caller identified by `(conversation_id, pane_id, herdr_session)`.
+
+    When both `conversation_id` and `pane_id` are None (unscoped CLI/user caller), returns True.
+    """
+    cleaned_conv = clean_text(conversation_id)
+    cleaned_pane = clean_text(pane_id)
+    resolved_session = clean_text(herdr_session) or current_herdr_session()
+    if cleaned_conv is not None:
+        if item.conversation_id is not None:
+            return item.conversation_id == cleaned_conv
+        if cleaned_pane is not None:
+            return _same_pane(item.pane_id, item.herdr_session, cleaned_pane, resolved_session)
+        return False
+    if cleaned_pane is not None:
+        return _same_pane(item.pane_id, item.herdr_session, cleaned_pane, resolved_session)
+    return True
+
+
+def resolve_item(
+    item_id: str,
+    *,
+    conversation_id: str | None = None,
+    pane_id: str | None = None,
+    herdr_session: str | None = None,
+) -> WaitingItem | None:
     cleaned_id = clean_text(item_id)
     if cleaned_id is None:
         return None
@@ -1143,7 +1585,12 @@ def resolve_item(item_id: str, *, conversation_id: str | None = None) -> Waiting
             if (
                 item.id == cleaned_id
                 and removed is None
-                and (conversation_id is None or item.conversation_id == conversation_id)
+                and is_item_owned_by(
+                    item,
+                    conversation_id=conversation_id,
+                    pane_id=pane_id,
+                    herdr_session=herdr_session,
+                )
             ):
                 removed = item
             else:
@@ -1279,6 +1726,172 @@ def list_items(
             all_panes=all_panes,
             resolved_session=resolved_session,
         )
+
+
+def list_all_open_entries() -> list[OpenItemEntry]:
+    """Return every currently open item across all sessions in the shared store and read-only peer snapshots."""
+    now = time.time()
+    with _locked_state(now) as (path, state):
+        if _stop_orphaned_watches(state, now):
+            _save_unlocked(path, state)
+        entries = [OpenItemEntry(item=item) for item in state.items]
+    entries.extend(_load_claude_open_entries(now))
+    return entries
+
+
+def find_open_entry(item_id: str) -> OpenItemEntry | None:
+    """Look up an open item by id across all sessions (including read-only peer snapshots)."""
+    cleaned_id = clean_text(item_id)
+    if cleaned_id is None:
+        return None
+    for entry in list_all_open_entries():
+        if entry.item.id == cleaned_id:
+            return entry
+    return None
+
+
+def live_agent_labels() -> tuple[
+    dict[str, tuple[str | None, str | None]],
+    dict[str, tuple[str | None, str | None]],
+]:
+    """Best-effort map of live herdr `(agent_name, agent_kind)` keyed by pane key and conversation id."""
+    if _herdr_bin() is None:
+        return {}, {}
+    by_pane: dict[str, tuple[str | None, str | None]] = {}
+    by_conv: dict[str, tuple[str | None, str | None]] = {}
+    with herdr_budget(timeout=0.5):
+        grouped = _herdr_all_live_agents()
+    for sess, agents in grouped.items():
+        for agent in agents:
+            agent_name = clean_text(agent.get("name"))
+            agent_kind = clean_text(agent.get("agent"))
+            if agent_name is None and agent_kind is None:
+                continue
+            label = (agent_name, agent_kind)
+            pane = clean_text(agent.get("pane_id"))
+            if pane is not None:
+                by_pane[pane_session_key(pane, sess)] = label
+                if sess in (None, "default"):
+                    by_pane.setdefault(pane, label)
+            conv = _agent_session_value(agent)
+            if conv is not None:
+                by_conv[conv] = label
+    return by_pane, by_conv
+
+
+def format_owner_tag(
+    item: WaitingItem,
+    *,
+    harness: str | None = None,
+    current_conversation_id: str | None = None,
+    current_pane_id: str | None = None,
+    current_herdr_session: str | None = None,
+    agent_labels: tuple[
+        dict[str, tuple[str | None, str | None]],
+        dict[str, tuple[str | None, str | None]],
+    ]
+    | None = None,
+) -> str:
+    """Format an item's owning session/agent/pane tag for cross-session `list(all=True)` and duplicate notices."""
+    by_pane, by_conv = agent_labels if agent_labels is not None else ({}, {})
+    agent_name: str | None = None
+    agent_kind: str | None = None
+    pane_key = item_pane_key(item.pane_id, item.herdr_session)
+    if pane_key is not None and pane_key in by_pane:
+        agent_name, agent_kind = by_pane[pane_key]
+    elif item.conversation_id is not None and item.conversation_id in by_conv:
+        agent_name, agent_kind = by_conv[item.conversation_id]
+    kind = agent_kind or harness
+
+    parts: list[str] = []
+    if (
+        harness is None
+        and (clean_text(current_conversation_id) is not None or clean_text(current_pane_id) is not None)
+        and is_item_owned_by(
+            item,
+            conversation_id=current_conversation_id,
+            pane_id=current_pane_id,
+            herdr_session=current_herdr_session,
+        )
+    ):
+        parts.append("this session")
+    if agent_name is not None and kind is not None:
+        parts.append(f"agent: {agent_name} ({kind})")
+    elif agent_name is not None:
+        parts.append(f"agent: {agent_name}")
+    elif kind is not None:
+        parts.append(f"agent: {kind}")
+    if item.pane_id is not None:
+        pane_tag = (
+            f"{item.herdr_session}/{item.pane_id}"
+            if item.herdr_session and item.herdr_session != "default"
+            else item.pane_id
+        )
+        parts.append(f"pane: {pane_tag}")
+    if item.conversation_id is not None:
+        parts.append(f"session: {item.conversation_id}")
+    if not parts:
+        parts.append(f"cwd: {Path(item.cwd).name}" if item.cwd else "unattributed")
+    if item.route is not None:
+        parts.append(f"route: {item.route.agent}")
+    return ", ".join(parts)
+
+
+def format_all_items_list(
+    entries: Sequence[OpenItemEntry],
+    *,
+    current_conversation_id: str | None = None,
+    current_pane_id: str | None = None,
+    current_herdr_session: str | None = None,
+) -> str:
+    """Render `list(all=True)` output with owning session/agent/pane metadata for every open item."""
+    if not entries:
+        return "Nothing waiting on you."
+    labels = live_agent_labels()
+    lines: list[str] = []
+    for entry in entries:
+        owner = format_owner_tag(
+            entry.item,
+            harness=entry.harness,
+            current_conversation_id=current_conversation_id,
+            current_pane_id=current_pane_id,
+            current_herdr_session=current_herdr_session,
+            agent_labels=labels,
+        )
+        watch_line = watch_status_line(entry.item)
+        meta = f"owner: {owner}; {watch_line}" if watch_line else f"owner: {owner}"
+        lines.append(f"- [{entry.item.id}] {entry.item.title} ({meta})")
+    return "\n".join(lines)
+
+
+def format_duplicate_warning(
+    matches: Sequence[DuplicateMatch],
+    *,
+    current_conversation_id: str | None = None,
+    current_pane_id: str | None = None,
+    current_herdr_session: str | None = None,
+    list_hint: str = "list(all: true)",
+    override_hint: str = "add with allowDuplicate: true",
+) -> str:
+    """Format a structured rejection message when `add` matches existing open item(s)."""
+    labels = live_agent_labels()
+    lines = ["Not added: possible duplicate of existing open waiting-on-you item(s):"]
+    for match in matches:
+        owner = format_owner_tag(
+            match.item,
+            harness=match.harness,
+            current_conversation_id=current_conversation_id,
+            current_pane_id=current_pane_id,
+            current_herdr_session=current_herdr_session,
+            agent_labels=labels,
+        )
+        reasons_text = ", ".join(match.reasons)
+        lines.append(f"- [{match.item.id}] {match.item.title} (owner: {owner}; matched: {reasons_text})")
+    lines.append(
+        f"Check whether that existing item already covers your ask (or call {list_hint} to inspect all open items). "
+        f"If this is a distinct ask, call {override_hint}."
+    )
+    return "\n".join(lines)
 
 
 def load_drafts() -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:

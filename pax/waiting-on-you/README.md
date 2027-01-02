@@ -4,7 +4,7 @@ Native [Pax](https://github.com/pydantic/pydantic-ai) (`pydantic-ai-pax`) drop-i
 
 Shares the persistent state store and herdr pane TUI with [`antigravity/waiting-on-you`](../../antigravity/waiting-on-you):
 
-- **Agent tools (`waiting_on_you_add`, `waiting_on_you_resolve`, `waiting_on_you_list`)** and instructions, scoped to the main conversation (omitted on delegated sub-agents and headless `-p` runs).
+- **Agent tools (`waiting_on_you_add`, `waiting_on_you_resolve`, `waiting_on_you_list`)** and instructions, scoped to the main conversation (omitted on delegated sub-agents and headless `-p` runs). `waiting_on_you_list(all=True)` shows open items across all sessions with owner metadata; `waiting_on_you_add` rejects likely duplicates across sessions unless `allow_duplicate=True` is passed; `waiting_on_you_resolve` only removes items owned by the calling session.
 - **Status-bar segment** showing `<N> waiting on you: <title> (prefix+y)` in Pax's footer while items are open.
 - **Native answer + image delivery**: watches the shared store and delivers answers straight into Pax via `host.send_input(text, images=...)` — immediately when idle, or queued behind the running turn while working — attaching images pasted in the herdr TUI (`Ctrl+V` via `cc-clip paste`) as native `BinaryContent` blocks.
 - **Herdr integration**: syncs the `waiting_on_you` pane token to herdr for the peach indicator dot, and works with the same `prefix+y` herdr pane TUI (`antigravity/waiting-on-you/scripts/popup.py`).

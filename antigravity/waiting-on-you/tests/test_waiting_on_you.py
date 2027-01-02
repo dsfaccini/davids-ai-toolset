@@ -3168,6 +3168,241 @@ class WaitingOnYouTest(unittest.TestCase):
             f'The user picked "Unit tests", "Build" on the "Waiting on you" pane: Select checks [{item.id}]',
         )
 
+    def test_list_all_shows_peer_sessions_with_owner_metadata_and_scopes_resolve(self) -> None:
+        item_self = store.add_item(
+            title="Approve release deploy",
+            pane_id="w1:p1",
+            conversation_id="conv-coord",
+            use_environment=False,
+        )
+        item_peer = store.add_item(
+            title="Merge PR #42",
+            pane_id="w1:p2",
+            conversation_id="conv-mgr",
+            options=("Merge", "Hold"),
+            route=store.Route(agent="gates-mgr", ref="merge #42"),
+            use_environment=False,
+        )
+        item_named = store.add_item(
+            title="Rotate staging key",
+            pane_id="w2:p3",
+            herdr_session="ops",
+            conversation_id="conv-ops",
+            use_environment=False,
+        )
+        # Sibling Claude Code read-only peer snapshot.
+        claude_open = store.claude_open_file_path()
+        claude_open.write_text(
+            json.dumps({
+                "version": 1,
+                "sessions": {
+                    "cc-sess-1": {
+                        "savedAt": time.time(),
+                        "paneId": "w3:p4",
+                        "items": [{"id": "cc0001", "title": "Confirm DNS cutover"}],
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        agents_by_session: dict[str | None, list[dict[str, object]]] = {
+            "default": [
+                {"pane_id": "w1:p1", "name": "coordinator", "agent": "agy", "agent_session": {"value": "conv-coord"}},
+                {"pane_id": "w1:p2", "name": "backend-mgr", "agent": "agy", "agent_session": {"value": "conv-mgr"}},
+                {"pane_id": "w3:p4", "name": "claude-worker", "agent": "claude", "agent_session": {"value": "cc-sess-1"}},
+            ],
+            "ops": [
+                {"pane_id": "w2:p3", "name": "ops-mgr", "agent": "codex", "agent_session": {"value": "conv-ops"}},
+            ],
+        }
+
+        with (
+            mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-coord", "HERDR_PANE_ID": "w1:p1"}),
+            mock.patch.object(store, "_herdr_bin", return_value="/usr/local/bin/herdr"),
+            mock.patch.object(store, "_herdr_all_live_agents", return_value=agents_by_session),
+        ):
+            # Default (all omitted) and explicit all=False return only caller's own items.
+            own_default = mcp_server.handle_tool_call("list", {})["content"][0]["text"]
+            own_false = mcp_server.handle_tool_call("list", {"all": False})["content"][0]["text"]
+            self.assertEqual(own_default, f"- [{item_self.id}] Approve release deploy")
+            self.assertEqual(own_false, own_default)
+
+            # all=True returns every open item across sessions with owner metadata.
+            all_text = mcp_server.handle_tool_call("list", {"all": True})["content"][0]["text"]
+            self.assertIn(f"- [{item_self.id}] Approve release deploy", all_text)
+            self.assertIn("this session, agent: coordinator (agy), pane: w1:p1, session: conv-coord", all_text)
+            self.assertIn(f"- [{item_peer.id}] Merge PR #42", all_text)
+            self.assertIn("agent: backend-mgr (agy), pane: w1:p2, session: conv-mgr, route: gates-mgr", all_text)
+            self.assertIn(f"- [{item_named.id}] Rotate staging key", all_text)
+            self.assertIn("agent: ops-mgr (codex), pane: ops/w2:p3, session: conv-ops", all_text)
+            self.assertIn("- [cc0001] Confirm DNS cutover", all_text)
+            self.assertIn("agent: claude-worker (claude), pane: w3:p4, session: cc-sess-1", all_text)
+
+            # Resolve stays scoped to caller's own items and refuses peer / external items clearly.
+            deny_peer = mcp_server.handle_tool_call("resolve", {"id": item_peer.id})
+            self.assertTrue(deny_peer.get("isError"))
+            self.assertIn("belongs to another session", deny_peer["content"][0]["text"])
+            self.assertIn("backend-mgr", deny_peer["content"][0]["text"])
+            self.assertEqual(len(store.list_items(conversation_id="conv-mgr")), 1)
+
+            deny_cc = mcp_server.handle_tool_call("resolve", {"id": "cc0001"})
+            self.assertTrue(deny_cc.get("isError"))
+            self.assertIn("belongs to another session", deny_cc["content"][0]["text"])
+
+            # Resolving own item works.
+            ok_own = mcp_server.handle_tool_call("resolve", {"id": item_self.id})
+            self.assertNotIn("isError", ok_own)
+            self.assertEqual(ok_own["content"][0]["text"], f"Removed {item_self.id}.")
+
+            # Resolving nonexistent item keeps the standard message.
+            missing = mcp_server.handle_tool_call("resolve", {"id": "dead00"})
+            self.assertTrue(missing.get("isError"))
+            self.assertEqual(missing["content"][0]["text"], "no item dead00 on the pane")
+
+    def test_add_duplicate_detection_across_sessions_and_allow_duplicate_override(self) -> None:
+        pr_item = store.add_item(
+            title="Merge scro PR #42",
+            detail="https://github.com/dsfaccini/scro/pull/42",
+            pane_id="w1:p2",
+            conversation_id="conv-mgr",
+            use_environment=False,
+        )
+        apr_item = store.add_item(
+            title="Approve prod deploy",
+            detail="Run `scro approval approve apr_9f82ab12`",
+            pane_id="w1:p2",
+            conversation_id="conv-mgr",
+            use_environment=False,
+        )
+        run_item = store.add_item(
+            title="Investigate CI failure",
+            detail="https://github.com/dsfaccini/scro/actions/runs/9876543210",
+            pane_id="w1:p2",
+            conversation_id="conv-mgr",
+            use_environment=False,
+        )
+        cmd_item = store.add_item(
+            title="Upgrade ashburn host",
+            detail="Run `ashburn-upgrade` or `david-cmd wait ashburn-upgrade`",
+            pane_id="w1:p2",
+            conversation_id="conv-mgr",
+            use_environment=False,
+        )
+        title_item = store.add_item(
+            title="Plug in the SD card",
+            pane_id="w1:p2",
+            conversation_id="conv-mgr",
+            use_environment=False,
+        )
+        store.claude_open_file_path().write_text(
+            json.dumps({
+                "version": 1,
+                "sessions": {
+                    "cc-sess-2": {
+                        "savedAt": time.time(),
+                        "paneId": "w4:p1",
+                        "items": [
+                            {
+                                "id": "cc0002",
+                                "title": "Rotate Cloudflare token",
+                                "detail": "Token request tok_778899",
+                            }
+                        ],
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "conv-cos", "HERDR_PANE_ID": "w1:p1"}):
+            # 1. Matching URL (subpath /files normalized to canonical PR URL).
+            dup_url = mcp_server.handle_tool_call(
+                "add",
+                {"title": "Please review", "detail": "See https://github.com/dsfaccini/scro/pull/42/files"},
+            )
+            self.assertTrue(dup_url.get("isError"))
+            self.assertIn(pr_item.id, dup_url["content"][0]["text"])
+            self.assertIn("matching URL", dup_url["content"][0]["text"])
+            self.assertIn("allowDuplicate: true", dup_url["content"][0]["text"])
+
+            # 2. Matching PR ref without URL.
+            dup_pr = mcp_server.handle_tool_call("add", {"title": "Approve PR #42 before merge"})
+            self.assertTrue(dup_pr.get("isError"))
+            self.assertIn(pr_item.id, dup_pr["content"][0]["text"])
+            self.assertIn("matching PR/issue #42", dup_pr["content"][0]["text"])
+
+            # 3. Matching approval ID.
+            dup_apr = mcp_server.handle_tool_call("add", {"title": "Pending approval", "detail": "ID: apr_9f82ab12"})
+            self.assertTrue(dup_apr.get("isError"))
+            self.assertIn(apr_item.id, dup_apr["content"][0]["text"])
+            self.assertIn("matching ID apr_9f82ab12", dup_apr["content"][0]["text"])
+
+            # 4. Matching run ID.
+            dup_run = mcp_server.handle_tool_call("add", {"title": "Re-run failed job", "detail": "run 9876543210"})
+            self.assertTrue(dup_run.get("isError"))
+            self.assertIn(run_item.id, dup_run["content"][0]["text"])
+            self.assertIn("matching run ID 9876543210", dup_run["content"][0]["text"])
+
+            # 5. Matching command name.
+            dup_cmd = mcp_server.handle_tool_call("add", {"title": "Please run ashburn-upgrade"})
+            self.assertTrue(dup_cmd.get("isError"))
+            self.assertIn(cmd_item.id, dup_cmd["content"][0]["text"])
+            self.assertIn("matching command `ashburn-upgrade`", dup_cmd["content"][0]["text"])
+
+            # 6. High title token overlap.
+            dup_title = mcp_server.handle_tool_call("add", {"title": "Plug in SD card"})
+            self.assertTrue(dup_title.get("isError"))
+            self.assertIn(title_item.id, dup_title["content"][0]["text"])
+            self.assertIn("similar title", dup_title["content"][0]["text"])
+
+            # 7. Cross-harness duplicate against Claude Code open item.
+            dup_cc = mcp_server.handle_tool_call("add", {"title": "Approve token", "detail": "Handle tok_778899"})
+            self.assertTrue(dup_cc.get("isError"))
+            self.assertIn("cc0002", dup_cc["content"][0]["text"])
+            self.assertIn("agent: claude", dup_cc["content"][0]["text"])
+
+            # Non-match cases MUST NOT be blocked.
+            # Different PR in same repo (disjoint explicit IDs prevent title similarity false positive).
+            ok_diff_pr = mcp_server.handle_tool_call(
+                "add",
+                {"title": "Merge scro PR #43", "detail": "https://github.com/dsfaccini/scro/pull/43"},
+            )
+            self.assertNotIn("isError", ok_diff_pr)
+
+            # Same PR number in a different explicit repo.
+            ok_diff_repo = mcp_server.handle_tool_call(
+                "add",
+                {"title": "Merge other PR #42", "detail": "https://github.com/other/repo/pull/42"},
+            )
+            self.assertNotIn("isError", ok_diff_repo)
+
+            # Identical title with a different approval ID.
+            ok_diff_apr = mcp_server.handle_tool_call(
+                "add",
+                {"title": "Approve prod deploy", "detail": "Run `scro approval approve apr_111111`"},
+            )
+            self.assertNotIn("isError", ok_diff_apr)
+
+            # Distinct environments with low title overlap.
+            ok_distinct = mcp_server.handle_tool_call("add", {"title": "Approve staging deploy"})
+            self.assertNotIn("isError", ok_distinct)
+
+            # Explicit allowDuplicate: true bypasses duplicate rejection.
+            ok_override = mcp_server.handle_tool_call(
+                "add",
+                {"title": "Plug in SD card", "allowDuplicate": True},
+            )
+            self.assertNotIn("isError", ok_override)
+
+            # Once peer resolves its item, adding the same ask without allowDuplicate succeeds.
+            store.resolve_item(run_item.id)
+            ok_after_resolve = mcp_server.handle_tool_call(
+                "add",
+                {"title": "Re-run failed job", "detail": "run 9876543210"},
+            )
+            self.assertNotIn("isError", ok_after_resolve)
+
 
 if __name__ == "__main__":
     unittest.main()

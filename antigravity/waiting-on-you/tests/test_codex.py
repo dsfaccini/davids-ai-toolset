@@ -90,3 +90,36 @@ class CodexWaitingOnYouTest(unittest.TestCase):
             self.call_tool("first", "add", title="After move")
         (item,) = store.list_items(all_panes=True)
         self.assertEqual(item.pane_id, "w8:p4")
+
+    def test_list_all_duplicate_detection_and_scoped_resolve_across_threads(self) -> None:
+        self.call_tool(
+            "first",
+            "add",
+            title="Merge scro PR #42",
+            detail="https://github.com/dsfaccini/scro/pull/42",
+        )
+        (first_item,) = store.list_items(all_panes=True)
+
+        # Default list stays scoped to calling thread; all=True exposes peer thread with owner metadata.
+        self.assertEqual(self.call_tool("second", "list")["content"][0]["text"], "Nothing waiting on you.")
+        all_text = self.call_tool("second", "list", all=True)["content"][0]["text"]
+        self.assertIn(first_item.id, all_text)
+        self.assertIn("session: first", all_text)
+
+        # Duplicate add from second thread is rejected unless allowDuplicate is true.
+        dup = self.call_tool("second", "add", title="Review PR #42")
+        self.assertTrue(dup.get("isError"))
+        self.assertIn(first_item.id, dup["content"][0]["text"])
+        self.assertIn("session: first", dup["content"][0]["text"])
+
+        ok_distinct = self.call_tool("second", "add", title="Review PR #43")
+        self.assertNotIn("isError", ok_distinct)
+
+        ok_override = self.call_tool("second", "add", title="Review PR #42", allowDuplicate=True)
+        self.assertNotIn("isError", ok_override)
+
+        # Cross-thread resolve is refused with ownership explanation.
+        deny_resolve = self.call_tool("second", "resolve", id=first_item.id)
+        self.assertTrue(deny_resolve.get("isError"))
+        self.assertIn("belongs to another session", deny_resolve["content"][0]["text"])
+        self.assertEqual(len(store.list_items(conversation_id="first")), 1)
