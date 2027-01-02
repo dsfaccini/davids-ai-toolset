@@ -3150,9 +3150,15 @@ class WaitingOnYouTest(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         rendered = captured.decode("utf-8", errors="replace")
-        self.assertIn("[1] [ ] Unit tests\n", rendered)
-        self.assertIn("[2] [ ] Lint pass\n", rendered)
-        self.assertIn("[3] [ ] Build\n", rendered)
+        # Both macOS (\n + CHA) and Linux ncurses (CUP) move to a new row between options.
+        self.assertRegex(
+            rendered,
+            r"\[1\] \[ \] Unit tests(?:\r?\n\x1b\[\d+G|\x1b\[\d+;\d+H)\[2\] \[ \] Lint pass",
+        )
+        self.assertRegex(
+            rendered,
+            r"\[2\] \[ \] Lint pass(?:\r?\n\x1b\[\d+G|\x1b\[\d+;\d+H)\[3\] \[ \] Build",
+        )
         self.assertIn("[1] [x] Unit tests", rendered)
         self.assertIn("[3] [x] Build", rendered)
         self.assertIn("[Enter] Submit (1 selected)", rendered)
